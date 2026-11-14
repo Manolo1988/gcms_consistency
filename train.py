@@ -343,7 +343,7 @@ def _move_batch_to_device(batch, device, channels_last=False):
     for k, v in batch.items():
         if torch.is_tensor(v):
             v = v.to(device, non_blocking=True)
-            if k == "input" and channels_last and v.ndim == 4:
+            if k in {"input", "input_rt_pair"} and channels_last and v.ndim == 4:
                 v = v.contiguous(memory_format=torch.channels_last)
         batch_dev[k] = v
     return batch_dev
@@ -448,7 +448,18 @@ def _build_proto_subset_loader(dataset, cfg, device):
 
 def build_loaders(metadata_csv, train_idx, val_idx, cfg, product_col,
                   input_transform=None, device=None, augmentation_enabled=True):
+    if getattr(cfg, "rt_pair_enabled", False) and not augmentation_enabled:
+        raise ValueError("RT 成对训练要求启用训练集增强")
     aug = GCMSAugmentation(cfg) if augmentation_enabled else None
+    if aug is not None and aug.rt_pair_enabled:
+        print(
+            "  [RT pair] 两路原有损失取平均；"
+            f"lambda_rt_consistency={float(cfg.lambda_rt_consistency):g}, "
+            f"configured_max={float(cfg.rt_pair_shift_seconds):g}s, "
+            f"actual_max={aug.rt_pair_max_points * aug.rt_pair_step_seconds:.4f}s, "
+            f"step={aug.rt_pair_step_seconds:.4f}s；"
+            "验证/原型注册使用无增强输入"
+        )
     ds_train = GCMSDataset(metadata_csv, product_col=product_col,
                                                      augmentation=aug, indices=train_idx,
                                                      input_transform=input_transform)
@@ -617,6 +628,7 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
     amp_enabled = _cuda_amp_enabled(cfg, device) if cfg is not None else False
     amp_dtype = _amp_dtype(cfg) if cfg is not None else torch.float16
     channels_last = _channels_last_enabled(cfg, device) if cfg is not None else False
+    rt_pair_enabled = bool(getattr(cfg, "rt_pair_enabled", False))
 
     # DANN alpha 渐进增大
     p = epoch / total_epochs
@@ -636,6 +648,10 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
             batch, device, channels_last=channels_last
         )
         x = batch_dev["input"]
+        if rt_pair_enabled and "input_rt_pair" not in batch_dev:
+            raise ValueError("已启用 RT 成对训练，但当前 batch 缺少 input_rt_pair")
+        if rt_pair_enabled and batch_dev["input_rt_pair"].shape != x.shape:
+            raise ValueError("RT 成对训练两路输入的形状必须相同")
 
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(
@@ -648,7 +664,20 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
                               and getattr(cfg, "recon_batch_conditioning", False))
                           else None),
             )
-            losses = criterion(out, batch_dev)
+            if rt_pair_enabled:
+                # 两组均做两次相同结构的前向；不能按一致性权重跳过第二路。
+                paired_out = model(
+                    batch_dev["input_rt_pair"],
+                    batch_id=(batch_dev["batch"]
+                              if getattr(cfg, "recon_batch_conditioning", False)
+                              else None),
+                )
+                losses = criterion.forward_paired(out, paired_out, batch_dev)
+                losses["rt_shift_abs_seconds"] = (
+                    batch_dev["rt_pair_shift_seconds"].float().abs().mean()
+                )
+            else:
+                losses = criterion(out, batch_dev)
             loss = losses["total"]
 
         if amp_enabled and scaler is not None:
@@ -877,6 +906,12 @@ def run_fold(fold_idx, train_idx, val_idx, batch_name, metadata_csv, cfg):
               f"hardpair={m_train.get('hardpair',0):.3f} "
               f"recon={m_train.get('recon',0):.3f} "
               f"total={m_train.get('total',0):.3f}")
+        if getattr(cfg, "rt_pair_enabled", False):
+            print(f"    RT pair: base={m_train['view_base_total']:.4f} "
+                  f"shifted={m_train['view_pair_total']:.4f} "
+                  f"consistency={m_train['rt_consistency']:.4f} "
+                  f"weighted={m_train['rt_consistency_weighted']:.4f} "
+                  f"mean_abs_shift={m_train['rt_shift_abs_seconds']:.2f}s")
 
         epoch_num = epoch + 1
         eval_interval, in_final_stage = _resolve_eval_interval(cfg, epoch_num, cfg.epochs)
@@ -1173,6 +1208,13 @@ def train_single_model(cfg: Config):
               f"hardpair={m_train.get('hardpair',0):.3f} "
               f"recon={m_train.get('recon',0):.3f} "
               f"total={m_train.get('total',0):.3f}")
+
+        if getattr(cfg, "rt_pair_enabled", False):
+            print(f"    RT pair: base={m_train['view_base_total']:.4f} "
+                  f"shifted={m_train['view_pair_total']:.4f} "
+                  f"consistency={m_train['rt_consistency']:.4f} "
+                  f"weighted={m_train['rt_consistency_weighted']:.4f} "
+                  f"mean_abs_shift={m_train['rt_shift_abs_seconds']:.2f}s")
 
         epoch_num = epoch + 1
         eval_interval, in_final_stage = _resolve_eval_interval(cfg, epoch_num, cfg.epochs)

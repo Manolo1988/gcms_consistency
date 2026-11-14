@@ -389,6 +389,12 @@ def main():
                         help="分类辅助头损失权重")
     parser.add_argument("--lambda_hard_pair", type=float, default=None,
                         help="易混产品对 hard margin 权重")
+    parser.add_argument("--rt_pair_enabled", action="store_true", default=None,
+                        help="启用 RT 成对训练；一致性权重为0时仍使用相同双路流程")
+    parser.add_argument("--rt_pair_shift_seconds", type=float, default=None,
+                        help="配对 RT 平移最大绝对幅度，单位秒，启用成对训练时必须大于0")
+    parser.add_argument("--lambda_rt_consistency", type=float, default=None,
+                        help="两路归一化 z 的平方距离约束权重，0表示仅成对增强")
     parser.add_argument("--skip_disabled_loss_heads", action="store_true",
                         help="权重为0的辅助损失头不参与模型前向计算")
     parser.add_argument("--supcon_temperature", type=float, default=None,
@@ -620,6 +626,7 @@ def main():
         "seed", "epochs", "batch_size", "lr", "weight_decay",
         "lambda_supcon", "lambda_adv", "lambda_proto", "lambda_recon", "lambda_cls",
         "lambda_hard_pair", "hard_pair_margin", "proto_margin",
+        "rt_pair_enabled", "rt_pair_shift_seconds", "lambda_rt_consistency",
         "supcon_temperature", "feature_dim", "proj_dim",
         "accept_percentile", "reject_threshold_factor",
         "open_score_base_weight", "open_score_margin_weight",
@@ -643,6 +650,14 @@ def main():
         value = getattr(args, name)
         if value is not None:
             setattr(cfg, name, value)
+    if not (0.0 <= cfg.rt_pair_shift_seconds < float("inf")):
+        parser.error("--rt_pair_shift_seconds 必须为有限非负数，单位秒")
+    if not (0.0 <= cfg.lambda_rt_consistency < float("inf")):
+        parser.error("--lambda_rt_consistency 必须为有限非负数")
+    if cfg.rt_pair_enabled and cfg.rt_pair_shift_seconds <= 0:
+        parser.error("启用 --rt_pair_enabled 时必须显式指定正数 --rt_pair_shift_seconds")
+    if cfg.lambda_rt_consistency > 0 and not cfg.rt_pair_enabled:
+        parser.error("--lambda_rt_consistency 大于0时必须启用 --rt_pair_enabled")
     if args.eval_interval is not None:
         cfg.eval_interval = int(args.eval_interval)
         cfg.eval_interval_search = int(args.eval_interval)

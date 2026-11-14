@@ -282,9 +282,40 @@ class UnifiedLoss(nn.Module):
         self.lam_proto = cfg.lambda_proto
         self.lam_recon = cfg.lambda_recon
         self.lam_hard_pair = getattr(cfg, "lambda_hard_pair", 0.0)
+        self.rt_pair_enabled = bool(getattr(cfg, "rt_pair_enabled", False))
+        self.lam_rt_consistency = float(getattr(cfg, "lambda_rt_consistency", 0.0))
+        if not (0.0 <= self.lam_rt_consistency < float("inf")):
+            raise ValueError("RT 一致性权重必须为有限非负数")
+        if self.lam_rt_consistency > 0 and not self.rt_pair_enabled:
+            raise ValueError("RT 一致性损失要求启用 rt_pair_enabled")
+        if self.rt_pair_enabled and not cfg.embed_normalize:
+            raise ValueError("RT 一致性实验要求使用与推理一致的归一化 z")
 
     def set_label_names(self, label_names):
         self.hard_pair_loss.set_label_names(label_names)
+
+    def forward_paired(self, model_out, paired_out, batch):
+        """两路原有损失取平均，再约束推理嵌入；权重为0也完整计算。"""
+        if not self.rt_pair_enabled:
+            raise ValueError("RT 配对损失要求启用 rt_pair_enabled")
+        z, paired_z = model_out["z"], paired_out["z"]
+        if z.ndim != 2 or z.shape != paired_z.shape or z.shape[0] == 0:
+            raise ValueError("两路 RT 嵌入必须是相同形状的非空二维张量")
+        # 重建目标也必须对应各自输入；产品/批次标签保持一致。
+        paired_batch = dict(batch, input=batch["input_rt_pair"])
+        base_losses = self(model_out, batch)
+        paired_losses = self(paired_out, paired_batch)
+        losses = {key: 0.5 * (value + paired_losses[key])
+                  for key, value in base_losses.items()}
+        # 用 float32 累加，避免未来开启 AMP 时平方距离精度不足。
+        consistency = (z.float() - paired_z.float()).square().sum(dim=1).mean()
+        weighted = self.lam_rt_consistency * consistency
+        losses["view_base_total"] = base_losses["total"]
+        losses["view_pair_total"] = paired_losses["total"]
+        losses["rt_consistency"] = consistency
+        losses["rt_consistency_weighted"] = weighted
+        losses["total"] = losses["total"] + weighted
+        return losses
 
     def forward(self, model_out, batch):
         labels = batch["product"]

@@ -112,6 +112,7 @@ def _dump_records(records, path, tag=""):
             batch=np.array([
                 str(r.get("batch_name", r.get("batch_label"))) for r in records
             ]),
+            sample_id=np.array([str(r["sample_id"]) for r in records]),
         )
         print(f"  [Dump] {tag or 'records'} -> {Path(path).name} ({len(records)} 条)")
     except Exception as exc:  # 落盘失败不影响评估
@@ -210,6 +211,134 @@ def _apply_eval_exclusions(records, cfg, label="records"):
 # ═══════════════════════════════════════════════════════════
 #  指标组 1: 产品识别 (Setting A)
 # ═══════════════════════════════════════════════════════════
+
+def embedding_geometry_metrics(records, train_records, proto_store):
+    """只读取现有嵌入/原始均值原型；不重归一化、不改变预测和拒识。"""
+    names = [str(name) for name in proto_store.class_names]
+    if len(names) < 2:
+        return {"status": "unavailable", "reason": "至少需要两个注册原型"}
+    vectors = []
+    for name in names:
+        value = proto_store.prototypes[name]
+        if hasattr(value, "detach"):
+            value = value.detach().cpu().numpy()
+        vectors.append(np.asarray(value, dtype=np.float64))
+    centers = np.stack(vectors)
+    if centers.ndim != 2 or not np.isfinite(centers).all():
+        raise ValueError("嵌入诊断要求有限的二维原型矩阵")
+    name_to_index = {name: i for i, name in enumerate(names)}
+    gaps = np.linalg.norm(centers[:, None] - centers[None, :], axis=2)
+    pair_rows = [{"product_a": a, "product_b": names[j], "distance": float(gaps[i, j])}
+                 for i, a in enumerate(names) for j in range(i + 1, len(names))]
+    tolerance = 1e-8
+
+    def annotate(rows):
+        for row in rows:
+            name = str(row["true_class"])
+            if name not in name_to_index:
+                raise ValueError(f"嵌入诊断找不到真实产品原型: {name}")
+            own = name_to_index[name]
+            z = np.asarray(row["z"], dtype=np.float64)
+            if z.shape != centers[own].shape or not np.isfinite(z).all():
+                raise ValueError("样本嵌入与原型形状不一致或包含非有限值")
+            distances = np.linalg.norm(centers - z, axis=1)
+            rivals = distances.copy()
+            rivals[own] = np.inf
+            rival = int(rivals.argmin())
+            gap = float(gaps[own, rival])
+            direction = centers[rival] - centers[own]
+            # 对当前最近异类原型：投影比>1等价于该异类比自身更近。
+            projection = (float(2 * np.dot(z - centers[own], direction) / gap**2)
+                          if gap > tolerance else None)
+            nearest_gap = float(np.min(np.delete(gaps[own], own)))
+            row.update({
+                "d_own": float(distances[own]),
+                "nearest_rival_class": names[rival],
+                "d_rival": float(distances[rival]),
+                "distance_margin": float(distances[rival] - distances[own]),
+                "rival_prototype_gap": gap,
+                "nearest_prototype_gap": nearest_gap,
+                "d_own_over_half_nearest_gap": (
+                    float(2 * distances[own] / nearest_gap) if nearest_gap > tolerance else None),
+                "boundary_projection_ratio": projection,
+                "boundary_crossed": bool(distances[rival] < distances[own] - tolerance),
+                "boundary_tie": bool(abs(distances[rival] - distances[own]) <= tolerance),
+            })
+
+    annotate(train_records)
+    annotate(records)
+    # 训练集参照：整批留出，剩余同产品训练批次建中心，不使用测试嵌入。
+    train_by_product = {}
+    for row in train_records:
+        train_by_product.setdefault(str(row["true_class"]), []).append(row)
+    for rows in train_by_product.values():
+        zs = np.stack([np.asarray(r["z"], dtype=np.float64) for r in rows])
+        batches = np.array([str(r["batch_name"]) for r in rows])
+        for batch in sorted(set(batches)):
+            other = batches != batch
+            center = zs[other].mean(axis=0) if other.any() else None
+            for i in np.flatnonzero(~other):
+                rows[i]["d_own_train_leave_batch_out"] = (
+                    float(np.linalg.norm(zs[i] - center)) if center is not None else None)
+
+    def stats(rows, field):
+        values = [float(r[field]) for r in rows if r.get(field) is not None]
+        return ({"mean": float(np.mean(values)), "median": float(np.median(values)),
+                 "p90": float(np.percentile(values, 90))} if values else None)
+
+    def summarize(rows):
+        return {
+            "n": len(rows), "correct": sum(bool(r["correct"]) for r in rows),
+            "accuracy": float(np.mean([r["correct"] for r in rows])) if rows else None,
+            "boundary_crossed_n": sum(bool(r["boundary_crossed"]) for r in rows),
+            "boundary_crossed_rate": float(np.mean([r["boundary_crossed"] for r in rows])) if rows else None,
+            "boundary_tie_n": sum(bool(r["boundary_tie"]) for r in rows),
+            "prediction_geometry_disagreement_n": sum(
+                not r["boundary_tie"] and bool(r["correct"]) == bool(r["boundary_crossed"])
+                for r in rows),
+            **{field: stats(rows, field) for field in (
+                "d_own", "distance_margin", "boundary_projection_ratio",
+                "d_own_over_half_nearest_gap")},
+        }
+
+    def group_row(rows, product, batch=None):
+        ref = train_by_product.get(product, [])
+        train_d = stats(ref, "d_own")
+        train_loo = stats(ref, "d_own_train_leave_batch_out")
+        d = stats(rows, "d_own")
+        center = centers[name_to_index[product]]
+        centroid = np.mean([r["z"] for r in rows], axis=0, dtype=np.float64)
+        own = name_to_index[product]
+        nearest_gap = float(np.min(np.delete(gaps[own], own)))
+        return {
+            "product": product, **({"batch_name": batch} if batch is not None else {}),
+            **summarize(rows),
+            "centroid_d_own": float(np.linalg.norm(centroid - center)),
+            "nearest_prototype_gap": nearest_gap,
+            "train_reference_n": len(ref),
+            "train_d_own": train_d, "train_leave_batch_out_d_own": train_loo,
+            "d_own_over_train_mean": (d["mean"] / train_d["mean"]
+                                      if train_d and train_d["mean"] > tolerance else None),
+            "d_own_over_train_leave_batch_out_mean": (
+                d["mean"] / train_loo["mean"] if train_loo and train_loo["mean"] > tolerance else None),
+        }
+
+    products, batches = [], []
+    for product in sorted({str(r["true_class"]) for r in records}):
+        rows = [r for r in records if str(r["true_class"]) == product]
+        products.append(group_row(rows, product))
+        for batch in sorted({str(r["batch_name"]) for r in rows}):
+            batches.append(group_row([r for r in rows if str(r["batch_name"]) == batch], product, batch))
+    return {
+        "status": "ok", "distance": "euclidean_raw_mean_prototypes",
+        "boundary_tolerance": tolerance, "prototype_classes": names,
+        "train_reference": "无增强训练样本；留一批参照排除整个同产品批次；单批产品不可计算",
+        "boundary_definition": "d_rival < d_own - tolerance；distance_margin>0安全；projection_ratio>1越界；径向半间距比不代表越界",
+        "overall": summarize(records), "train_overall": summarize(train_records),
+        "per_product": products, "per_product_batch": batches,
+        "prototype_distances": pair_rows,
+    }
+
 
 def product_identification_metrics(records, train_records=None):
     """
@@ -1308,6 +1437,7 @@ def evaluate_setting_a(model, loader_train_noaug, loader_val, proto_store,
 
     pid = product_identification_metrics(val_records, train_records)
     con = consistency_scoring_metrics(val_records)
+    geometry = embedding_geometry_metrics(val_records, train_records, proto_store)
     dump_path = None
     if bool(getattr(cfg, "eval_dump_embeddings", False)):
         # 同一次评估里 Setting A 会被调用多次 (主留出批次 + stress 批次),
@@ -1333,11 +1463,25 @@ def evaluate_setting_a(model, loader_train_noaug, loader_val, proto_store,
     print(f"  Batch pred:     {rob['batch_predictability']:.4f}")
     print(f"  Dist ratio:     {rob.get('dist_ratio_mean', float('nan')):.4f}"
           "  (跨批距离/批内距离, 1.0=分不开)")
+    if geometry["status"] == "ok":
+        overall = geometry["overall"]
+        print(f"  Geometry:       crossed={overall['boundary_crossed_n']}/{overall['n']}, "
+              f"ties={overall['boundary_tie_n']}, "
+              f"prediction_disagreements={overall['prediction_geometry_disagreement_n']}")
+        for row in geometry["per_product"]:
+            ref = row["train_leave_batch_out_d_own"]
+            ref_text = f"{ref['mean']:.4f}" if ref else "N/A(无其他训练批次)"
+            print(f"    {row['product']}: acc={row['correct']}/{row['n']}, "
+                  f"d_own={row['d_own']['mean']:.4f}, train_LOBO={ref_text}, "
+                  f"crossed={row['boundary_crossed_n']}/{row['n']}, "
+                  f"nearest_gap={row['nearest_prototype_gap']:.4f}")
 
     return {
         "product_identification": pid,
         "consistency_scoring": con,
         "batch_robustness": rob,
+        "embedding_geometry": geometry,
+        "geometry_train_records": train_records,
         "records": val_records,
     }
 
@@ -2091,6 +2235,24 @@ def _save_single_summary(result_a, result_b, result_c, split, out_dir,
             return [_s_recursive(v) for v in obj]
         return _s(obj)
 
+    def _export_geometry(result, prefix):
+        geometry = result.get("embedding_geometry")
+        if not geometry or geometry.get("status") != "ok":
+            return {}
+        files = {}
+        for key, suffix in (("per_product", "products"), ("per_product_batch", "batches"),
+                            ("prototype_distances", "prototype_distances")):
+            path = out_dir / f"{prefix}_geometry_{suffix}.csv"
+            pd.json_normalize(geometry[key], sep="_").to_csv(path, index=False)
+            files[suffix] = path.name
+        # 训练参照单独保存，便于复核训练水平，避免与留出/压力批次混合。
+        train_path = out_dir / f"{prefix}_geometry_train_samples.csv"
+        train_rows = [{k: v for k, v in row.items() if k != "z" and not isinstance(v, np.ndarray)}
+                      for row in result.get("geometry_train_records", [])]
+        pd.DataFrame(train_rows).to_csv(train_path, index=False)
+        files["train_samples"] = train_path.name
+        return files
+
     def _export_setting_a_records(records):
         """Write per-sample Setting A predictions for downstream error audits."""
         if not records:
@@ -2234,6 +2396,9 @@ def _save_single_summary(result_a, result_b, result_c, split, out_dir,
         summary["setting_a_prediction_exports"] = _s_recursive(
             _export_setting_a_records(result_a.get("records", []))
         )
+        if result_a.get("embedding_geometry"):
+            summary["setting_a_embedding_geometry"] = _s_recursive(result_a["embedding_geometry"])
+            summary["setting_a_embedding_geometry"]["files"] = _export_geometry(result_a, "setting_a")
 
     if result_b:
         summary["setting_b"] = {
@@ -2263,7 +2428,7 @@ def _save_single_summary(result_a, result_b, result_c, split, out_dir,
 
     if stress_results:
         summary["stress_batches"] = {}
-        for batch_name, result in stress_results.items():
+        for stress_index, (batch_name, result) in enumerate(stress_results.items(), start=1):
             summary["stress_batches"][str(batch_name)] = {
                 "n_samples": int(result.get("n_samples", 0)),
                 "product_identification": {
@@ -2277,6 +2442,17 @@ def _save_single_summary(result_a, result_b, result_c, split, out_dir,
                     k: _s(v) for k, v in result["batch_robustness"].items()
                 },
             }
+            if result.get("embedding_geometry"):
+                item = summary["stress_batches"][str(batch_name)]
+                item["embedding_geometry"] = _s_recursive(result["embedding_geometry"])
+                prefix = f"stress_{stress_index:02d}"
+                item["embedding_geometry"]["files"] = _export_geometry(result, prefix)
+                # 压力批次样本另存，不能覆盖主留出测试的逐样本结果。
+                path = out_dir / f"{prefix}_geometry_samples.csv"
+                rows = [{k: v for k, v in r.items() if k != "z" and not isinstance(v, np.ndarray)}
+                        for r in result.get("records", [])]
+                pd.DataFrame(rows).to_csv(path, index=False)
+                item["embedding_geometry"]["files"]["samples"] = path.name
 
     if baselines_readme:
         summary["baselines_readme"] = {}

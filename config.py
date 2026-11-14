@@ -244,6 +244,9 @@ class Config:
     recon_batch_conditioning: bool = False    # 重建解码器拼批次条件 (批次信息走解码旁路)
     lambda_cls: float = 0.40                  # Focal 分类辅助头权重
     lambda_hard_pair: float = 0.12            # 易混产品对边界约束 (加强)
+    rt_pair_enabled: bool = False             # RT 成对训练独立开关；权重为0仍生成两路
+    rt_pair_shift_seconds: float = 0.0        # 配对 RT 平移最大绝对秒数；启用时显式指定
+    lambda_rt_consistency: float = 0.0        # 两路归一化 z 的平方距离约束权重
     supcon_temperature: float = 0.07          # SupCon 温度参数
     proto_margin: float = 1.5                 # 原型损失推斥间距
     hard_pair_margin: float = 0.40            # 易混对最近异类原型至少远出该距离(增大)

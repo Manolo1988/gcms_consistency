@@ -32,15 +32,45 @@ class GCMSAugmentation:
         )
         self.mz_channel_drop = cfg.aug_mz_channel_drop
         self.tic_jitter = cfg.aug_tic_jitter
+        self.rt_pair_enabled = bool(getattr(cfg, "rt_pair_enabled", False))
+        if self.rt_pair_enabled:
+            if (cfg.in_channels != 2 or getattr(cfg, "input_raw_pca_enabled", False)
+                    or getattr(cfg, "input_pca_precomputed", False)):
+                raise ValueError("RT 配对平移仅支持未做 PCA 的双通道输入")
+            rt_range = np.asarray(cfg.rt_range, dtype=np.float64)
+            if (rt_range.shape != (2,) or not np.isfinite(rt_range).all()
+                    or rt_range[1] <= rt_range[0] or cfg.rt_bins < 2):
+                raise ValueError("RT 配对平移要求有效的分钟范围和至少两个 RT 点")
+            self.rt_pair_bins = int(cfg.rt_bins)
+            # 当前物理 RT 网格由 linspace 生成，包含两个端点；配置范围单位为分钟。
+            self.rt_pair_step_seconds = float(
+                (rt_range[1] - rt_range[0]) * 60.0 / (self.rt_pair_bins - 1)
+            )
+            max_seconds = float(cfg.rt_pair_shift_seconds)
+            if (not np.isfinite(max_seconds) or max_seconds <= 0
+                    or max_seconds >= (rt_range[1] - rt_range[0]) * 60.0):
+                raise ValueError("RT 配对平移幅度须为正数且小于整个 RT 范围")
+            self.rt_pair_max_points = int(np.floor(max_seconds / self.rt_pair_step_seconds))
+            if self.rt_pair_max_points < 1:
+                raise ValueError("RT 配对平移幅度小于一个 RT 网格间隔")
 
-    def __call__(self, x: np.ndarray) -> np.ndarray:
-        """x: (C, H, W) float32"""
+    def __call__(self, x: np.ndarray, return_background=False):
+        """x: (C, H, W) float32；配对时同时跟踪无噪声背景。"""
         x = x.copy()
         C, H, W = x.shape
+        background = None
+        if return_background:
+            # 冻结双通道由非负网格单调变换得到，零信号为各通道最小值。
+            # 只保留 CxHx1 背景，跟踪强度/RT 变化，不复制整张谱图。
+            background = np.broadcast_to(
+                x.min(axis=(1, 2))[:, None, None], (C, H, 1)
+            ).copy()
 
         # 1. 随机强度缩放
         scale = np.random.uniform(self.intensity_lo, self.intensity_hi)
         x *= scale
+        if background is not None:
+            background *= scale
 
         # 2. 高斯噪声
         if self.noise_std > 0:
@@ -62,6 +92,8 @@ class GCMSAugmentation:
             dx = np.random.randint(-self.mz_shift, self.mz_shift + 1)
             x = np.roll(x, dy, axis=1)
             x = np.roll(x, dx, axis=2)
+            if background is not None:
+                background = np.roll(background, dy, axis=1)
 
         # 5. 基线漂移 (低频正弦叠加, 模拟色谱基线漂移)
         if self.baseline_amp > 0 and np.random.rand() < 0.5:
@@ -71,6 +103,8 @@ class GCMSAugmentation:
             amp = np.random.uniform(0, self.baseline_amp)
             baseline = amp * np.sin(t + phase)  # (H,)
             x += baseline[np.newaxis, :, np.newaxis]
+            if background is not None:
+                background += baseline[np.newaxis, :, np.newaxis]
 
         # 6. 峰展宽/收窄 (沿 RT 轴高斯卷积, 模拟色谱柱效率变化)
         if self.peak_broaden_sigma > 0 and np.random.rand() < self.peak_broaden_prob:
@@ -78,6 +112,8 @@ class GCMSAugmentation:
             sigma = np.random.uniform(0.5, self.peak_broaden_sigma)
             for c in range(C):
                 x[c] = gaussian_filter1d(x[c], sigma=sigma, axis=0)
+                if background is not None:
+                    background[c] = gaussian_filter1d(background[c], sigma=sigma, axis=0)
 
         # 7. RT 非线性扭曲 (保留时间漂移的真实模拟)
         if self.rt_warp_strength > 0 and np.random.rand() < self.rt_warp_prob:
@@ -94,6 +130,8 @@ class GCMSAugmentation:
             )
             idx_map = np.clip(warp_map * (H - 1), 0, H - 1).astype(np.int64)
             x = x[:, idx_map, :]
+            if background is not None:
+                background = background[:, idx_map, :]
 
         # 8. m/z 通道随机丢弃 (模拟检测器噪声/离子抑制)
         if self.mz_channel_drop > 0 and np.random.rand() < 0.3:
@@ -106,8 +144,38 @@ class GCMSAugmentation:
             jitter = 1.0 + np.random.uniform(-self.tic_jitter,
                                               self.tic_jitter)
             x *= jitter
+            if background is not None:
+                background *= jitter
 
+        if return_background:
+            return x, background
         return x
+
+    @staticmethod
+    def _shift_rt(x, points, background):
+        """沿 RT 整数格平移；正数表示出峰变晚，空缺填目的位置的背景。"""
+        if abs(points) >= x.shape[1]:
+            raise ValueError("RT 平移不得移出整个时间范围")
+        shifted = np.empty_like(x)
+        shifted[:] = background
+        if points > 0:
+            shifted[:, points:, :] = x[:, :-points, :]
+        elif points < 0:
+            shifted[:, :points, :] = x[:, -points:, :]
+        else:
+            shifted[:] = x
+        return shifted
+
+    def paired(self, x):
+        """一次共享增强后生成基础/平移两路，返回实际平移秒数。"""
+        if not self.rt_pair_enabled:
+            raise ValueError("生成 RT 配对样本前须启用 rt_pair_enabled")
+        if x.ndim != 3 or x.shape[0] != 2 or x.shape[1] != self.rt_pair_bins:
+            raise ValueError("RT 配对样本形状与双通道 RT 网格配置不一致")
+        base, background = self(x, return_background=True)
+        points = int(np.random.randint(-self.rt_pair_max_points, self.rt_pair_max_points + 1))
+        shifted = self._shift_rt(base, points, background)
+        return base, shifted, float(points * self.rt_pair_step_seconds)
 
 
 class GCMSDataset(Dataset):
@@ -178,15 +246,23 @@ class GCMSDataset(Dataset):
         if self.input_transform is not None:
             x = self.input_transform(x)
 
+        paired = None
         if self.aug is not None:
-            x = self.aug(x)
+            if getattr(self.aug, "rt_pair_enabled", False):
+                x, paired, shift_seconds = self.aug.paired(x)
+            else:
+                x = self.aug(x)
 
-        return {
+        sample = {
             "input": torch.from_numpy(x),
             "product": torch.tensor(row["product_label"], dtype=torch.long),
             "batch": torch.tensor(row["batch_label"], dtype=torch.long),
             "sample_id": row["sample_id"],
         }
+        if paired is not None:
+            sample["input_rt_pair"] = torch.from_numpy(paired)
+            sample["rt_pair_shift_seconds"] = torch.tensor(shift_seconds, dtype=torch.float32)
+        return sample
 
     def get_product_names(self):
         return list(self.product_enc.classes_)
