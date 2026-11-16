@@ -298,7 +298,18 @@ class UnifiedLoss(nn.Module):
         """两路原有损失取平均，再约束推理嵌入；权重为0也完整计算。"""
         if not self.rt_pair_enabled:
             raise ValueError("RT 配对损失要求启用 rt_pair_enabled")
-        z, paired_z = model_out["z"], paired_out["z"]
+        if self.lam_rt_consistency > 0 and not (
+            model_out.get("z_consistency_pre_dropout", False)
+            and paired_out.get("z_consistency_pre_dropout", False)
+        ):
+            raise ValueError(
+                "RT 一致性约束要求模型提供 Dropout 前的推理嵌入；"
+                "当前骨干暂不支持"
+            )
+        z = model_out.get("z_consistency")
+        paired_z = paired_out.get("z_consistency")
+        if z is None or paired_z is None:
+            z, paired_z = model_out["z"], paired_out["z"]
         if z.ndim != 2 or z.shape != paired_z.shape or z.shape[0] == 0:
             raise ValueError("两路 RT 嵌入必须是相同形状的非空二维张量")
         # 重建目标也必须对应各自输入；产品/批次标签保持一致。

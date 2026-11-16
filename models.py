@@ -164,7 +164,7 @@ class GCMSEncoder(nn.Module):
         self.out_dim = channels[3]
         self.feat_map_dim = channels[3]
 
-    def forward(self, x):
+    def forward(self, x, return_pre_dropout=False):
         x = self.stem(x)
 
         x = self.stage1(x)
@@ -177,8 +177,10 @@ class GCMSEncoder(nn.Module):
         x = self.attn3(x)
 
         feat_map = x                              # 保留，用于 Grad-CAM
-        z = self.pool(x).flatten(1)
-        z = self.drop(z)
+        pooled = self.pool(x).flatten(1)
+        z = self.drop(pooled)
+        if return_pre_dropout:
+            return z, feat_map, pooled
         return z, feat_map
 
 
@@ -669,14 +671,31 @@ class GCMSConsistencyNet(nn.Module):
         )
 
     def forward(self, x, return_feat_map=False, batch_id=None):
-        enc_raw, feat_map = self.encoder(x)
+        if isinstance(self.encoder, GCMSEncoder):
+            enc_raw, feat_map, enc_pre_dropout = self.encoder(
+                x, return_pre_dropout=True
+            )
+            has_pre_dropout_embedding = True
+        else:
+            enc_raw, feat_map = self.encoder(x)
+            enc_pre_dropout = None
+            has_pre_dropout_embedding = False
         z_raw = self.embed_head(enc_raw)
+        z_consistency_raw = (
+            self.embed_head(enc_pre_dropout)
+            if enc_pre_dropout is not None else None
+        )
 
         # 归一化嵌入 (度量学习标准做法)
         if self.embed_normalize:
             z = F.normalize(z_raw, dim=1)
+            z_consistency = (
+                F.normalize(z_consistency_raw, dim=1)
+                if z_consistency_raw is not None else None
+            )
         else:
             z = z_raw
+            z_consistency = z_consistency_raw
 
         active = self.active_heads
         proj = self.proj_head(z_raw) if active is None or active["proj"] else None
@@ -689,6 +708,8 @@ class GCMSConsistencyNet(nn.Module):
 
         out = {
             "z": z,
+            "z_consistency": z_consistency,
+            "z_consistency_pre_dropout": has_pre_dropout_embedding,
             "z_raw": z_raw,
             "proj": proj,
             "domain_logits": domain_logits,
