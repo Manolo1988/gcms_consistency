@@ -85,8 +85,9 @@ class Config:
 
     # ── 主算法选择 (默认回到 README 主模型) ─────────────────
     primary_model: str = "deep_consistency"   # deep_consistency / raw_pca_mlp
-    input_raw_pca_enabled: bool = True         # 仅 deep_consistency: raw -> PCA -> model
+    input_raw_pca_enabled: bool = False        # 论文主路线直接使用 RT×m/z；PCA 仅作消融
     input_raw_pca_components: int = 128
+    require_train_only_preprocessing: bool = True  # 论文主结果禁止全数据/未知范围拟合 PCA
     raw_pca_components: int = 128
     raw_pca_hidden: str = "128,64"
     raw_pca_max_iter: int = 300
@@ -154,6 +155,7 @@ class Config:
     holdout_product_min_batches: int = 8      # 留出产品的最少批次覆盖
     holdout_batch_min_samples: int = 60       # 留出批次的最少样本数(已知类)
     holdout_batch_min_classes: int = 5        # 留出批次最少覆盖的已知产品数
+    min_eval_samples_per_class: int = 5       # 低于该样本数的类别只作探索性报告
     preferred_holdout_products: Tuple[str, ...] = ()
     preferred_holdout_batches: Tuple[str, ...] = ()
     val_ratio: float = 0.1                    # train_batches 内伪验证批次比例
@@ -215,7 +217,7 @@ class Config:
     tag_output_with_batch_and_product: bool = True
 
     # ── 数据准备: 直接原始矩阵PCA(不走栅格化bins) ─────────────
-    prepare_direct_raw_pca: bool = True
+    prepare_direct_raw_pca: bool = False       # 仅在显式启用 PCA 消融时打开
 
     # ── 数据准备表格导出 ─────────────────────────────────
     save_prepare_tables: bool = True

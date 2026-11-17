@@ -72,20 +72,57 @@ class GradCAM:
         return cam
 
 
-def find_top_regions(cam, rt_range, mz_range, top_k=10, min_size=5):
+def validate_regions_by_occlusion(model, x, target_proto, regions,
+                                  rt_range, spectral_range,
+                                  rt_half_width=8, spectral_half_width=2):
+    """遮挡候选区域并测量到目标原型的相似度下降。
+
+    返回的 ``score_drop`` 越大，说明该区域对当前产品识别越重要。对于
+    RT×m/z 主路线，这是比仅展示热图更直接的干预证据。
+    """
+    if target_proto is None or not regions:
+        return []
+    device = x.device
+    proto = target_proto.to(device).reshape(1, -1)
+    with torch.no_grad():
+        baseline = -torch.norm(model.encode(x) - proto, dim=1).item()
+
+    h, w = x.shape[2:]
+    rt_min, rt_max = rt_range
+    sp_min, sp_max = spectral_range
+    results = []
+    for region in regions:
+        rt_idx = int(round((region["rt"] - rt_min) / max(rt_max - rt_min, 1e-8) * (h - 1)))
+        sp_value = region.get("mz", region.get("component"))
+        sp_idx = int(round((sp_value - sp_min) / max(sp_max - sp_min, 1e-8) * (w - 1)))
+        y0, y1 = max(0, rt_idx - rt_half_width), min(h, rt_idx + rt_half_width + 1)
+        x0, x1 = max(0, sp_idx - spectral_half_width), min(w, sp_idx + spectral_half_width + 1)
+        masked = x.clone()
+        masked[:, :, y0:y1, x0:x1] = 0.0
+        with torch.no_grad():
+            masked_score = -torch.norm(model.encode(masked) - proto, dim=1).item()
+        item = dict(region)
+        item["score_drop"] = float(baseline - masked_score)
+        item["pixel_window"] = [int(y0), int(y1), int(x0), int(x1)]
+        results.append(item)
+    return sorted(results, key=lambda item: item["score_drop"], reverse=True)
+
+
+def find_top_regions(cam, rt_range, spectral_range, top_k=10, min_size=5,
+                     spectral_axis_kind="mz"):
     """
     在 Grad-CAM 热力图中找到最重要的区域，返回 RT 和 m/z 坐标。
     """
     H, W = cam.shape
     rt_min, rt_max = rt_range
-    mz_min, mz_max = mz_range
+    spectral_min, spectral_max = spectral_range
 
     # 简单方法: 把 cam 按行/列积分，找峰
     rt_profile = cam.mean(axis=1)
     mz_profile = cam.mean(axis=0)
 
     rt_axis = np.linspace(rt_min, rt_max, H)
-    mz_axis = np.linspace(mz_min, mz_max, W)
+    spectral_axis = np.linspace(spectral_min, spectral_max, W)
 
     # 取 top-k 的 RT 位置
     rt_top_idx = np.argsort(rt_profile)[-top_k:][::-1]
@@ -95,9 +132,11 @@ def find_top_regions(cam, rt_range, mz_range, top_k=10, min_size=5):
     for ri in rt_top_idx:
         for mi in mz_top_idx:
             if cam[ri, mi] > 0.3:
+                spectral_key = "mz" if spectral_axis_kind == "mz" else "component"
                 regions.append({
                     "rt": float(rt_axis[ri]),
-                    "mz": float(mz_axis[mi]),
+                    spectral_key: float(spectral_axis[mi]),
+                    "spectral_axis_kind": spectral_axis_kind,
                     "importance": float(cam[ri, mi]),
                 })
 
@@ -105,32 +144,34 @@ def find_top_regions(cam, rt_range, mz_range, top_k=10, min_size=5):
     return regions[:top_k]
 
 
-def plot_interpretation(x_np, cam, rt_range, mz_range,
+def plot_interpretation(x_np, cam, rt_range, spectral_range,
                         sample_id="", consistency_score=None,
-                        pred_class=None, save_dir=None):
+                        pred_class=None, save_dir=None,
+                        spectral_axis_kind="mz"):
     """
     绘制: 原始二维图 + Grad-CAM 叠加 + RT/m/z 投影。
     """
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
     rt_min, rt_max = rt_range
-    mz_min, mz_max = mz_range
+    spectral_min, spectral_max = spectral_range
+    spectral_label = "m/z" if spectral_axis_kind == "mz" else "PCA component"
 
     # (0,0) 原始输入 ch0
     ax = axes[0, 0]
     ax.imshow(x_np[0], aspect="auto", origin="lower",
-              extent=[mz_min, mz_max, rt_min, rt_max], cmap="viridis")
+              extent=[spectral_min, spectral_max, rt_min, rt_max], cmap="viridis")
     ax.set_title("Input Ch0 (Absolute)")
-    ax.set_xlabel("m/z")
+    ax.set_xlabel(spectral_label)
     ax.set_ylabel("RT (min)")
 
     # (0,1) Grad-CAM 叠加
     ax = axes[0, 1]
     ax.imshow(x_np[0], aspect="auto", origin="lower",
-              extent=[mz_min, mz_max, rt_min, rt_max], cmap="gray", alpha=0.5)
+              extent=[spectral_min, spectral_max, rt_min, rt_max], cmap="gray", alpha=0.5)
     ax.imshow(cam, aspect="auto", origin="lower",
-              extent=[mz_min, mz_max, rt_min, rt_max], cmap="jet", alpha=0.5)
+              extent=[spectral_min, spectral_max, rt_min, rt_max], cmap="jet", alpha=0.5)
     ax.set_title("Grad-CAM Overlay")
-    ax.set_xlabel("m/z")
+    ax.set_xlabel(spectral_label)
     ax.set_ylabel("RT (min)")
 
     # (1,0) RT 投影
@@ -144,11 +185,11 @@ def plot_interpretation(x_np, cam, rt_range, mz_range,
 
     # (1,1) m/z 投影
     ax = axes[1, 1]
-    mz_axis = np.linspace(mz_min, mz_max, cam.shape[1])
-    ax.plot(mz_axis, cam.mean(axis=0), color="blue")
-    ax.fill_between(mz_axis, cam.mean(axis=0), alpha=0.3, color="blue")
-    ax.set_title("m/z Contribution Profile")
-    ax.set_xlabel("m/z")
+    spectral_axis = np.linspace(spectral_min, spectral_max, cam.shape[1])
+    ax.plot(spectral_axis, cam.mean(axis=0), color="blue")
+    ax.fill_between(spectral_axis, cam.mean(axis=0), alpha=0.3, color="blue")
+    ax.set_title(f"{spectral_label} Contribution Profile")
+    ax.set_xlabel(spectral_label)
     ax.set_ylabel("Importance")
 
     title = f"Interpretation: {sample_id}"

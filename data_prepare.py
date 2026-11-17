@@ -262,7 +262,12 @@ def _save_prepare_table(
     table_df.to_csv(table_path, index=False, encoding="utf-8-sig")
 
 
-def _raw_direct_cache_key(metadata_csv: Path, cfg: Config, n_components: int) -> str:
+def _raw_direct_cache_key(
+    metadata_csv: Path,
+    cfg: Config,
+    n_components: int,
+    fit_indices=None,
+) -> str:
     st = metadata_csv.stat()
     payload = {
         "metadata_csv": str(metadata_csv.resolve()),
@@ -273,6 +278,7 @@ def _raw_direct_cache_key(metadata_csv: Path, cfg: Config, n_components: int) ->
         "mz_range": list(cfg.mz_range),
         "log_transform": bool(cfg.log_transform),
         "rt_target_bins": int(cfg.rt_bins),
+        "fit_indices": [int(i) for i in (fit_indices or [])],
     }
     raw = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("utf-8")
     import hashlib
@@ -377,12 +383,21 @@ def _resample_rt_linear(mat_rt_k: np.ndarray, src_rts: np.ndarray, target_len: i
     return np.asarray(out, dtype=np.float32)
 
 
-def _fit_or_load_raw_direct_input_pca(metadata_csv: Path, cfg: Config, n_components: int):
-    """基于原始 RT×m/z 矩阵拟合/加载 PCA 模型。"""
+def _fit_or_load_raw_direct_input_pca(
+    metadata_csv: Path,
+    cfg: Config,
+    n_components: int,
+    fit_indices,
+):
+    """仅使用训练索引对应的原始 RT×m/z 矩阵拟合/加载 PCA。"""
     cache_root = Path(cfg.prepared_dir) / "cache" / "input_pca"
     cache_root.mkdir(parents=True, exist_ok=True)
 
-    key = _raw_direct_cache_key(metadata_csv, cfg, n_components)
+    fit_indices = [int(i) for i in fit_indices]
+    if not fit_indices:
+        raise ValueError("fit_indices 为空；禁止在未声明训练范围时拟合 PCA")
+
+    key = _raw_direct_cache_key(metadata_csv, cfg, n_components, fit_indices)
     model_path = cache_root / f"raw_direct_rt_axis_pca_{key}.pkl"
     meta_path = cache_root / f"raw_direct_rt_axis_pca_{key}.json"
     ref_axis_path = cache_root / f"raw_direct_rt_axis_pca_{key}_ref_mz.npy"
@@ -401,6 +416,15 @@ def _fit_or_load_raw_direct_input_pca(metadata_csv: Path, cfg: Config, n_compone
         return model, ref_mz_axis.astype(np.float32), meta, True, model_path
 
     meta_df = pd.read_csv(metadata_csv)
+    # 索引定义必须与 GCMSDataset/_load_and_filter 完全一致。
+    meta_df = meta_df[
+        (meta_df["product_fine"] != "BLANK") & (~meta_df["is_special"].astype(bool))
+    ].reset_index(drop=True)
+    if max(fit_indices) >= len(meta_df):
+        raise IndexError(
+            f"PCA 训练索引越界: max={max(fit_indices)}, filtered_rows={len(meta_df)}"
+        )
+    meta_df = meta_df.iloc[fit_indices].reset_index(drop=True)
     if meta_df.empty:
         raise RuntimeError("metadata 为空，无法拟合 PCA")
 
@@ -453,6 +477,8 @@ def _fit_or_load_raw_direct_input_pca(metadata_csv: Path, cfg: Config, n_compone
         "n_skipped": int(skipped),
         "input_width": int(len(ref_mz_axis)),
         "n_components": int(getattr(ipca, "n_components_", n_components)),
+        "fit_scope": "train_idx_only",
+        "fit_index_count": int(len(fit_indices)),
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "cache_model_path": str(model_path),
         "cache_ref_mz_axis_path": str(ref_axis_path),
@@ -463,7 +489,7 @@ def _fit_or_load_raw_direct_input_pca(metadata_csv: Path, cfg: Config, n_compone
     return ipca, ref_mz_axis.astype(np.float32), meta, False, model_path
 
 
-def _precompute_input_pca_tensors(metadata_csv: Path, cfg: Config):
+def _precompute_input_pca_tensors(metadata_csv: Path, cfg: Config, fit_indices):
     """对原始 RT×m/z 数据做 PCA 并直接落盘 (不走栅格化 bins)。"""
     if not bool(getattr(cfg, "input_raw_pca_enabled", False)):
         return None
@@ -483,10 +509,19 @@ def _precompute_input_pca_tensors(metadata_csv: Path, cfg: Config):
         metadata_csv=Path(metadata_csv),
         cfg=cfg,
         n_components=n_comp,
+        fit_indices=fit_indices,
     )
 
     n_comp_real = int(getattr(pca_model, "n_components_", n_comp))
     rt_target_bins = int(getattr(cfg, "rt_bins", 1024) or 1024)
+
+    # 保存稳定、可迁移的解释与复现产物，避免 grid_info 只记录服务器缓存绝对路径。
+    import pickle
+    portable_model_path = Path(cfg.prepared_dir) / "input_pca_model.pkl"
+    portable_axis_path = Path(cfg.prepared_dir) / "input_pca_ref_mz.npy"
+    with open(portable_model_path, "wb") as f:
+        pickle.dump(pca_model, f)
+    np.save(portable_axis_path, ref_mz_axis.astype(np.float32))
 
     source = "cache_hit" if cache_hit else "cache_miss_fit"
     print(
@@ -530,6 +565,10 @@ def _precompute_input_pca_tensors(metadata_csv: Path, cfg: Config):
         "rt_target_bins": int(rt_target_bins),
         "ref_mz_axis_len": int(len(ref_mz_axis)),
         "cache_model_path": str(cache_model_path),
+        "portable_model_path": str(portable_model_path),
+        "portable_ref_mz_axis_path": str(portable_axis_path),
+        "fit_scope": str(pca_meta.get("fit_scope", "train_idx_only")),
+        "fit_index_count": int(pca_meta.get("fit_index_count", len(fit_indices))),
         "cache_hit": bool(cache_hit),
     }
 
@@ -551,7 +590,12 @@ def _build_tensor_paths(metadata: pd.DataFrame, tensor_dir: Path, cfg: Config):
     return tensor_paths
 
 
-def _convert_all_raw_direct_pca(metadata: pd.DataFrame, out_dir: Path, cfg: Config):
+def _convert_all_raw_direct_pca(
+    metadata: pd.DataFrame,
+    out_dir: Path,
+    cfg: Config,
+    fit_indices,
+):
     """主路径：不做 bins，直接原始矩阵 PCA 后落盘。"""
     tensor_dir = out_dir / "tensors"
     tensor_dir.mkdir(parents=True, exist_ok=True)
@@ -566,7 +610,9 @@ def _convert_all_raw_direct_pca(metadata: pd.DataFrame, out_dir: Path, cfg: Conf
         "\n[Prepare] 使用原始 RT×m/z 直读 PCA 流程(不做栅格化 bins): "
         f"samples={len(metadata)}, rt_target={cfg.rt_bins}, pca_components={cfg.input_raw_pca_components}"
     )
-    pca_prepare_info = _precompute_input_pca_tensors(meta_path, cfg)
+    pca_prepare_info = _precompute_input_pca_tensors(
+        meta_path, cfg, fit_indices=fit_indices
+    )
 
     info = {
         "rt_bins": int(cfg.rt_bins),
@@ -581,6 +627,7 @@ def _convert_all_raw_direct_pca(metadata: pd.DataFrame, out_dir: Path, cfg: Conf
         "table_dir": "",
         "prepare_mode": "raw_rt_mz_direct_pca",
         "input_pca_source": "raw_rt_mz_no_bins",
+        "input_pca_fit_scope": "train_idx_only",
     }
 
     if pca_prepare_info is not None:
@@ -595,6 +642,13 @@ def _convert_all_raw_direct_pca(metadata: pd.DataFrame, out_dir: Path, cfg: Conf
         )
         info["input_pca_rt_bins"] = int(pca_prepare_info.get("rt_target_bins", cfg.rt_bins))
         info["input_pca_cache_model_path"] = str(pca_prepare_info.get("cache_model_path", ""))
+        info["input_pca_model_path"] = str(pca_prepare_info.get("portable_model_path", ""))
+        info["input_pca_ref_mz_axis_path"] = str(
+            pca_prepare_info.get("portable_ref_mz_axis_path", "")
+        )
+        info["input_pca_fit_index_count"] = int(
+            pca_prepare_info.get("fit_index_count", len(fit_indices or []))
+        )
         info["input_pca_cache_hit"] = bool(pca_prepare_info.get("cache_hit", False))
         info["input_pca_converted"] = int(pca_prepare_info.get("converted", 0))
         info["input_pca_failed"] = int(pca_prepare_info.get("failed", 0))
@@ -607,14 +661,21 @@ def _convert_all_raw_direct_pca(metadata: pd.DataFrame, out_dir: Path, cfg: Conf
     return metadata
 
 
-def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config):
+def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config, fit_indices=None):
     """逐样本读取 .D 并生成 .npz 张量。"""
     out_dir = Path(out_dir)
 
     if bool(getattr(cfg, "prepare_direct_raw_pca", True)) and bool(
         getattr(cfg, "input_raw_pca_enabled", False)
     ):
-        return _convert_all_raw_direct_pca(metadata, out_dir, cfg)
+        if fit_indices is None:
+            raise ValueError(
+                "启用预计算 PCA 时必须提供训练集 fit_indices；"
+                "请通过 main.py prepare 先完成批次划分"
+            )
+        return _convert_all_raw_direct_pca(
+            metadata, out_dir, cfg, fit_indices=fit_indices
+        )
 
     tensor_dir = out_dir / "tensors"
     tensor_dir.mkdir(parents=True, exist_ok=True)
@@ -630,6 +691,23 @@ def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config):
     mz_global_min = np.inf
     mz_global_max = -np.inf
     mz_stat_samples = 0
+
+    reuse_cached_tensors = True
+    existing_grid_info = out_dir / "grid_info.json"
+    if existing_grid_info.exists():
+        try:
+            previous = json.loads(existing_grid_info.read_text(encoding="utf-8"))
+            previous_pca = bool(previous.get("input_pca_precomputed", False))
+            requested_pca = bool(getattr(cfg, "input_raw_pca_enabled", False))
+            same_shape = (
+                int(previous.get("rt_bins", -1)) == int(cfg.rt_bins)
+                and int(previous.get("mz_bins", -1)) == int(cfg.mz_bins)
+            )
+            reuse_cached_tensors = (previous_pca == requested_pca) and same_shape
+            if not reuse_cached_tensors:
+                print("  [Prepare] 检测到旧张量模式/尺寸不匹配，将逐文件安全覆盖缓存。")
+        except Exception:
+            reuse_cached_tensors = False
 
     rt_range_use, mz_range_use = cfg.rt_range, cfg.mz_range
     print(f"\n使用固定范围: RT={rt_range_use}, m/z={mz_range_use}")
@@ -667,7 +745,7 @@ def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config):
         else:
             plot_path = None
 
-        if npz_path.exists():
+        if reuse_cached_tensors and npz_path.exists():
             if cfg.save_prepare_tables and (table_path is not None) and (not table_path.exists()):
                 try:
                     with np.load(npz_path) as npz:
@@ -757,7 +835,9 @@ def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config):
     meta_path = out_dir / "metadata.csv"
     metadata.to_csv(meta_path, index=False, encoding="utf-8-sig")
 
-    pca_prepare_info = _precompute_input_pca_tensors(meta_path, cfg)
+    pca_prepare_info = _precompute_input_pca_tensors(
+        meta_path, cfg, fit_indices=fit_indices
+    )
 
     info = {
         "rt_bins": cfg.rt_bins,
@@ -773,6 +853,9 @@ def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config):
     }
 
     if pca_prepare_info is not None:
+        info["input_pca_fit_scope"] = str(
+            pca_prepare_info.get("fit_scope", "train_idx_only")
+        )
         info["input_pca_precomputed"] = bool(pca_prepare_info.get("enabled", False))
         info["input_pca_applied"] = bool(pca_prepare_info.get("applied", False))
         info["input_pca_reason"] = str(pca_prepare_info.get("reason", "unknown"))
@@ -783,6 +866,13 @@ def convert_all(metadata: pd.DataFrame, out_dir: str, cfg: Config):
             pca_prepare_info.get("n_components", cfg.input_raw_pca_components)
         )
         info["input_pca_cache_model_path"] = str(pca_prepare_info.get("cache_model_path", ""))
+        info["input_pca_model_path"] = str(pca_prepare_info.get("portable_model_path", ""))
+        info["input_pca_ref_mz_axis_path"] = str(
+            pca_prepare_info.get("portable_ref_mz_axis_path", "")
+        )
+        info["input_pca_fit_index_count"] = int(
+            pca_prepare_info.get("fit_index_count", len(fit_indices or []))
+        )
         info["input_pca_cache_hit"] = bool(pca_prepare_info.get("cache_hit", False))
         info["input_pca_converted"] = int(pca_prepare_info.get("converted", 0))
 
@@ -826,4 +916,14 @@ if __name__ == "__main__":
         ans = input("\n开始转换张量? (y/n): ").strip().lower()
 
     if ans == "y":
-        convert_all(metadata, cfg.prepared_dir, cfg)
+        from dataset import create_data_split
+        prepared_dir = Path(cfg.prepared_dir)
+        prepared_dir.mkdir(parents=True, exist_ok=True)
+        metadata_csv = prepared_dir / "metadata.csv"
+        metadata.to_csv(metadata_csv, index=False, encoding="utf-8-sig")
+        product_col = ("product_fine" if cfg.product_granularity == "fine"
+                       else "product_coarse")
+        split = create_data_split(str(metadata_csv), cfg, product_col=product_col)
+        convert_all(
+            metadata, cfg.prepared_dir, cfg, fit_indices=split["train_idx"]
+        )

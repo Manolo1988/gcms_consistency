@@ -226,6 +226,87 @@ def _load_and_filter(metadata_csv, exclude_blanks=True, exclude_special=True):
     return df.reset_index(drop=True)
 
 
+def audit_batch_split(metadata_csv, split, product_col="product_fine",
+                      min_samples_per_class=5):
+    """审计训练/验证/测试是否按完整分析批次隔离。
+
+    该审计只支持“独立分析批次泛化”的论断，不推断时间或仪器漂移。
+    """
+    df = _load_and_filter(metadata_csv)
+    partitions = {
+        "train": split.get("train_idx", []),
+        "validation": split.get("val_idx", []),
+        "test": split.get("test_batch_idx", []),
+    }
+    declared = {
+        "train": split.get("model_train_batches", split.get("train_batches", [])),
+        "validation": split.get("model_select_holdout_batches", []),
+        "test": split.get("holdout_batches", []),
+    }
+
+    details = {}
+    errors = []
+    warnings = []
+    actual_batches = {}
+    n_rows = len(df)
+    for name, raw_indices in partitions.items():
+        indices = [int(i) for i in raw_indices]
+        invalid = [i for i in indices if i < 0 or i >= n_rows]
+        if invalid:
+            errors.append(
+                f"{name} 存在 {len(invalid)} 个越界索引 (filtered_rows={n_rows})"
+            )
+        valid = [i for i in indices if 0 <= i < n_rows]
+        subset = df.iloc[valid]
+        batches = sorted(subset["batch_name"].astype(str).unique().tolist())
+        actual_batches[name] = set(batches)
+        support = {
+            str(k): int(v)
+            for k, v in subset[product_col].value_counts().sort_index().items()
+        }
+        low_support = {
+            k: v for k, v in support.items() if v < int(min_samples_per_class)
+        }
+        if name == "test" and low_support:
+            warnings.append(
+                f"测试集中低样本类别(<{int(min_samples_per_class)}): {low_support}"
+            )
+        declared_set = {str(x) for x in declared[name]}
+        unexpected = sorted(actual_batches[name] - declared_set)
+        if declared_set and unexpected:
+            errors.append(f"{name} 出现未声明批次: {unexpected}")
+        details[name] = {
+            "n_samples": int(len(subset)),
+            "batches": batches,
+            "n_batches": int(len(batches)),
+            "class_support": support,
+            "low_support_classes": low_support,
+        }
+
+    overlaps = {
+        "train_validation": sorted(actual_batches["train"] & actual_batches["validation"]),
+        "train_test": sorted(actual_batches["train"] & actual_batches["test"]),
+        "validation_test": sorted(actual_batches["validation"] & actual_batches["test"]),
+    }
+    if overlaps["train_test"]:
+        errors.append(f"训练与测试批次重叠: {overlaps['train_test']}")
+    if overlaps["validation_test"]:
+        errors.append(f"验证与测试批次重叠: {overlaps['validation_test']}")
+    if split.get("model_select_holdout_batches") and overlaps["train_validation"]:
+        errors.append(f"训练与验证批次重叠: {overlaps['train_validation']}")
+
+    return {
+        "protocol": "independent_analysis_batch_generalization",
+        "claims_scope": "cross_batch_only_not_temporal_or_cross_instrument",
+        "is_valid": not errors,
+        "errors": errors,
+        "warnings": warnings,
+        "overlaps": overlaps,
+        "partitions": details,
+        "min_samples_per_class": int(min_samples_per_class),
+    }
+
+
 def leave_one_batch_out_splits(metadata_csv, product_col="product_fine",
                                exclude_blanks=True, exclude_special=True):
     """
@@ -617,6 +698,8 @@ def create_data_split(metadata_csv, cfg, product_col="product_fine"):
 
     # ── 5. 保存 ──
     split = {
+        "protocol": "independent_analysis_batch_generalization",
+        "claims_scope": "cross_batch_only_not_temporal_or_cross_instrument",
         "known_products": known_products,
         "holdout_products": holdout_products,
         "excluded_products": excluded_products,
@@ -645,6 +728,17 @@ def create_data_split(metadata_csv, cfg, product_col="product_fine"):
             ),
         },
     }
+
+    split["batch_audit"] = audit_batch_split(
+        metadata_csv,
+        split,
+        product_col=product_col,
+        min_samples_per_class=getattr(cfg, "min_eval_samples_per_class", 5),
+    )
+    if not split["batch_audit"]["is_valid"]:
+        raise RuntimeError(
+            f"批次划分无效: {split['batch_audit']['errors']}"
+        )
 
     split_path = Path(cfg.prepared_dir) / "split.json"
     split_path.parent.mkdir(parents=True, exist_ok=True)
@@ -737,4 +831,18 @@ def load_data_split(cfg):
             f"未找到 {split_path}, 请先运行 python main.py prepare"
         )
     with open(split_path) as f:
-        return json.load(f)
+        split = json.load(f)
+
+    metadata_csv = Path(cfg.prepared_dir) / "metadata.csv"
+    product_col = ("product_fine" if cfg.product_granularity == "fine"
+                   else "product_coarse")
+    audit = audit_batch_split(
+        metadata_csv,
+        split,
+        product_col=product_col,
+        min_samples_per_class=getattr(cfg, "min_eval_samples_per_class", 5),
+    )
+    if not audit["is_valid"]:
+        raise RuntimeError(f"批次划分审计失败: {audit['errors']}")
+    split["batch_audit"] = audit
+    return split

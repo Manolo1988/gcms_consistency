@@ -16,6 +16,9 @@ from sklearn.metrics import (
     silhouette_score, roc_curve,
 )
 from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from pathlib import Path
 import json
 import matplotlib
@@ -133,7 +136,7 @@ def collect_predictions(model, loader, proto_store, device, reject_factor=2.0):
 #  指标组 1: 产品识别 (Setting A)
 # ═══════════════════════════════════════════════════════════
 
-def product_identification_metrics(records, train_records=None):
+def product_identification_metrics(records, train_records=None, min_class_support=5):
     """
     Macro-F1, Accuracy, 跨批次准确率差 Δ。
     train_records: 训练集预测 (用于计算同批次准确率)。
@@ -149,13 +152,59 @@ def product_identification_metrics(records, train_records=None):
         y_true = [r["true_product"] for r in records]
         y_pred = [r["pred_product"] for r in records]
 
+    observed_labels = sorted(set(y_true))
+    confusion_labels = sorted(set(y_true) | set(y_pred))
+    class_support = {label: int(y_true.count(label)) for label in observed_labels}
+    supported_labels = [
+        label for label in observed_labels
+        if class_support[label] >= int(min_class_support)
+    ]
+    low_support_labels = {
+        label: class_support[label]
+        for label in observed_labels
+        if class_support[label] < int(min_class_support)
+    }
+
     metrics = {
         "accuracy": accuracy_score(y_true, y_pred),
         "macro_f1": f1_score(y_true, y_pred, average="macro", zero_division=0),
         "balanced_acc": balanced_accuracy_score(y_true, y_pred),
-        "confusion": confusion_matrix(y_true, y_pred).tolist(),
+        "confusion_labels": confusion_labels,
+        "confusion": confusion_matrix(y_true, y_pred, labels=confusion_labels).tolist(),
         "report": classification_report(y_true, y_pred, zero_division=0),
+        "class_support": class_support,
+        "supported_classes": supported_labels,
+        "low_support_classes": low_support_labels,
+        "min_class_support": int(min_class_support),
     }
+
+    if supported_labels:
+        keep = [i for i, label in enumerate(y_true) if label in supported_labels]
+        y_true_supported = [y_true[i] for i in keep]
+        y_pred_supported = [y_pred[i] for i in keep]
+        metrics["macro_f1_supported"] = f1_score(
+            y_true_supported, y_pred_supported, labels=supported_labels,
+            average="macro", zero_division=0,
+        )
+        metrics["balanced_acc_supported"] = balanced_accuracy_score(
+            y_true_supported, y_pred_supported
+        )
+    else:
+        metrics["macro_f1_supported"] = float("nan")
+        metrics["balanced_acc_supported"] = float("nan")
+
+    # 展示批次间性能离散程度，避免总体准确率被大批次主导。
+    per_batch = {}
+    if all("batch_label" in r for r in records):
+        for batch_id in sorted({str(r["batch_label"]) for r in records}):
+            idx = [i for i, r in enumerate(records) if str(r["batch_label"]) == batch_id]
+            bt, bp = [y_true[i] for i in idx], [y_pred[i] for i in idx]
+            per_batch[batch_id] = {
+                "n": int(len(idx)),
+                "accuracy": float(accuracy_score(bt, bp)),
+                "macro_f1": float(f1_score(bt, bp, average="macro", zero_division=0)),
+            }
+    metrics["per_batch"] = per_batch
 
     if train_records is not None:
         train_use_class_names = all(
@@ -237,15 +286,33 @@ def batch_robustness_metrics(records):
     else:
         result["silhouette_batch"] = np.nan
 
-    # 批次可预测性 (用嵌入预测批次标签的准确率 — 越低越好)
+    # 批次可预测性：必须在交叉验证外样本上计算，训练集原位准确率会严重高估。
     if len(np.unique(batch_labels)) > 1 and len(zs) > 10:
-        clf = LogisticRegression(max_iter=500, solver="lbfgs",
-                                 random_state=42)
-        clf.fit(zs, batch_labels)
-        batch_pred_acc = clf.score(zs, batch_labels)
-        result["batch_predictability"] = float(batch_pred_acc)
+        _, batch_counts = np.unique(batch_labels, return_counts=True)
+        n_splits = min(5, int(batch_counts.min()))
+        if n_splits >= 2:
+            clf = make_pipeline(
+                StandardScaler(),
+                LogisticRegression(max_iter=500, solver="lbfgs", random_state=42),
+            )
+            cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+            scores = cross_validate(
+                clf, zs, batch_labels, cv=cv,
+                scoring={"accuracy": "accuracy", "balanced_accuracy": "balanced_accuracy"},
+            )
+            result["batch_predictability"] = float(scores["test_accuracy"].mean())
+            result["batch_predictability_balanced"] = float(
+                scores["test_balanced_accuracy"].mean()
+            )
+            result["batch_predictability_std"] = float(scores["test_accuracy"].std(ddof=1))
+            result["batch_predictability_cv_folds"] = int(n_splits)
+            result["batch_chance_level"] = float(batch_counts.max() / batch_counts.sum())
+        else:
+            result["batch_predictability"] = np.nan
+            result["batch_predictability_balanced"] = np.nan
     else:
         result["batch_predictability"] = np.nan
+        result["batch_predictability_balanced"] = np.nan
 
     return result
 
@@ -807,13 +874,21 @@ def evaluate_setting_a(model, loader_train_noaug, loader_val, proto_store,
         model, loader_val, proto_store, device,
         reject_factor=cfg.reject_threshold_factor)
 
-    pid = product_identification_metrics(val_records, train_records)
+    pid = product_identification_metrics(
+        val_records,
+        train_records,
+        min_class_support=getattr(cfg, "min_eval_samples_per_class", 5),
+    )
     con = consistency_scoring_metrics(val_records)
     rob = batch_robustness_metrics(val_records)
 
     print(f"\n── Setting A [{fold_name}] ──")
     print(f"  Accuracy:       {pid['accuracy']:.4f}")
     print(f"  Macro-F1:       {pid['macro_f1']:.4f}")
+    print(f"  Supported F1:   {pid['macro_f1_supported']:.4f} "
+          f"(support >= {pid['min_class_support']})")
+    if pid["low_support_classes"]:
+        print(f"  探索性低样本类别: {pid['low_support_classes']}")
     if "cross_batch_gap" in pid:
         print(f"  Cross-batch Δ:  {pid['cross_batch_gap']:.4f}")
     print(f"  Score AUROC:    {con['AUROC_correct']:.4f}")
@@ -1063,6 +1138,17 @@ def evaluate_single_model(cfg):
     out_dir = Path(cfg.output_dir)
     viz_dir = out_dir / "visualizations"
 
+    grid_info_path = Path(cfg.prepared_dir) / "grid_info.json"
+    if grid_info_path.exists():
+        with open(grid_info_path) as f:
+            prepared_grid_info = json.load(f)
+        if (bool(prepared_grid_info.get("input_pca_precomputed", False))
+                and not bool(getattr(cfg, "input_raw_pca_enabled", False))):
+            raise RuntimeError(
+                "当前 prepared_dir 是 PCA score 张量，不能按原始 RT×m/z 模式评估。"
+                "请使用与训练一致的配置或重新 prepare。"
+            )
+
     # ── 加载模型 ──
     model_dir = out_dir / "final_model"
     if not (model_dir / "model.pt").exists():
@@ -1071,6 +1157,18 @@ def evaluate_single_model(cfg):
 
     # ── 输入变换: raw -> PCA(沿 m/z 轴) ──
     input_transform = None
+    grid_info_path = Path(cfg.prepared_dir) / "grid_info.json"
+    if grid_info_path.exists():
+        with open(grid_info_path) as f:
+            grid_info = json.load(f)
+        if bool(grid_info.get("input_pca_precomputed", False)):
+            fit_scope = str(grid_info.get("input_pca_fit_scope", "unknown"))
+            if (bool(getattr(cfg, "require_train_only_preprocessing", True))
+                    and fit_scope not in {"train_idx_only", "training_samples_only"}):
+                raise RuntimeError(
+                    "拒绝评估拟合范围不安全的预计算 PCA: "
+                    f"input_pca_fit_scope={fit_scope!r}. 请重新 prepare。"
+                )
     input_pca_path = model_dir / "input_rt_pca.pkl"
     if input_pca_path.exists():
         from input_pca import load_rt_axis_pca, RtAxisPcaTransform

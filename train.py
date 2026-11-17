@@ -7,6 +7,7 @@
 """
 import json, time
 import os
+import shutil
 from pathlib import Path
 import numpy as np
 import torch
@@ -283,16 +284,28 @@ def _build_input_transform_for_training(cfg, metadata_csv, train_idx):
         try:
             grid_info = json.loads(grid_info_path.read_text(encoding="utf-8"))
             if bool(grid_info.get("input_pca_precomputed", False)):
+                fit_scope = str(grid_info.get("input_pca_fit_scope", "unknown"))
+                safe_scopes = {"train_idx_only", "training_samples_only"}
+                if (bool(getattr(cfg, "require_train_only_preprocessing", True))
+                        and fit_scope not in safe_scopes):
+                    raise RuntimeError(
+                        "拒绝使用拟合范围不安全的预计算 PCA: "
+                        f"input_pca_fit_scope={fit_scope!r}. "
+                        "请在当前分支重新运行 python main.py prepare。"
+                    )
                 precomputed_comp = int(grid_info.get("input_pca_components", n_comp))
                 precomputed_rt = int(grid_info.get("input_pca_rt_bins", cfg.rt_bins))
                 cfg.rt_bins = precomputed_rt
                 cfg.mz_bins = precomputed_comp
                 setattr(cfg, "_input_pca_precomputed_active", True)
+                setattr(cfg, "_input_pca_fit_scope", fit_scope)
                 print(
                     "  [Input PCA] 检测到 prepared_data 已预先分解, "
                     f"直接使用落盘 tensor (rt_bins={precomputed_rt}, n_components={precomputed_comp})"
                 )
                 return None, None
+        except RuntimeError:
+            raise
         except Exception as e:
             print(f"  [Input PCA] 读取 grid_info 失败, 回退运行时 PCA: {e}")
 
@@ -317,6 +330,21 @@ def _build_input_transform_for_training(cfg, metadata_csv, train_idx):
     # 解码器重建尺寸需要和变换后的输入宽度保持一致。
     cfg.mz_bins = int(n_comp)
     return RtAxisPcaTransform(pca_model), pca_model
+
+
+def _validate_prepared_input_mode(cfg):
+    """阻止把 PCA score 张量误当成原始 m/z 张量（或反之）。"""
+    grid_info_path = Path(cfg.prepared_dir) / "grid_info.json"
+    if not grid_info_path.exists():
+        return
+    grid_info = json.loads(grid_info_path.read_text(encoding="utf-8"))
+    prepared_pca = bool(grid_info.get("input_pca_precomputed", False))
+    requested_pca = bool(getattr(cfg, "input_raw_pca_enabled", False))
+    if prepared_pca and not requested_pca:
+        raise RuntimeError(
+            "当前 prepared_dir 包含 PCA score 张量，但配置要求原始 RT×m/z。"
+            "请重新运行 python main.py prepare，或在仅做 PCA 消融时显式启用 PCA。"
+        )
 
 
 def _build_balanced_sampler(dataset):
@@ -652,6 +680,7 @@ def train_single_model(cfg: Config):
     set_seed(cfg.seed)
 
     split = load_data_split(cfg)
+    _validate_prepared_input_mode(cfg)
     device = get_device()
     metadata_csv = str(Path(cfg.prepared_dir) / "metadata.csv")
     product_col = ("product_fine" if cfg.product_granularity == "fine"
@@ -847,6 +876,15 @@ def train_single_model(cfg: Config):
         from input_pca import save_rt_axis_pca
 
         save_rt_axis_pca(input_pca_model, model_dir / "input_rt_pca.pkl")
+    elif bool(getattr(cfg, "_input_pca_precomputed_active", False)):
+        # 预计算路线也必须随模型保存 PCA loading 与真实 m/z 轴，供复现和化学解释使用。
+        prepared_dir = Path(cfg.prepared_dir)
+        portable_model = prepared_dir / "input_pca_model.pkl"
+        portable_axis = prepared_dir / "input_pca_ref_mz.npy"
+        if portable_model.exists():
+            shutil.copy2(portable_model, model_dir / "precomputed_input_pca.pkl")
+        if portable_axis.exists():
+            shutil.copy2(portable_axis, model_dir / "input_pca_ref_mz.npy")
     with open(model_dir / "product_classes.json", "w") as f:
         json.dump(list(ds_train.product_enc.classes_), f)
     with open(model_dir / "train_meta.json", "w") as f:
@@ -857,6 +895,7 @@ def train_single_model(cfg: Config):
             "num_products": int(ds_train.num_products),
             "input_raw_pca_enabled": pca_enabled,
             "input_raw_pca_precomputed": pca_precomputed,
+            "input_pca_fit_scope": str(getattr(cfg, "_input_pca_fit_scope", "train_idx_only")),
             "input_raw_pca_components": int(getattr(cfg, "input_raw_pca_components", cfg.mz_bins)),
             "input_raw_pca_rt_bins": int(getattr(cfg, "rt_bins", 0)),
             "tic_branch_enabled": bool(getattr(cfg, "tic_branch_enabled", False)),

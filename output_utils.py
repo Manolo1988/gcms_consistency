@@ -330,6 +330,11 @@ def build_leakage_check_report(cfg) -> dict:
                     warnings.append(
                         "PCA fit scope is unknown. Verify that PCA was fit on train_idx only."
                     )
+                elif pca_scope not in {"train_idx_only", "training_samples_only"}:
+                    issues.append(
+                        f"Unsupported PCA fit scope: {pca_scope!r}. "
+                        "Paper-grade runs require train_idx_only."
+                    )
 
     # Check if scalers/normalizers are train-only
     # (This is checked at runtime in train.py)

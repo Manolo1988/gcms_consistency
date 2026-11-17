@@ -128,10 +128,15 @@ def _ensure_prepared(cfg: Config):
 
     print(f"[{_now()}] preparing data for rt_bins={cfg.rt_bins}, mz_bins={cfg.mz_bins}")
     metadata = scan_dataset(cfg.dataset_root)
-    convert_all(metadata, cfg.prepared_dir, cfg)
+    prepared_dir = Path(cfg.prepared_dir)
+    prepared_dir.mkdir(parents=True, exist_ok=True)
     metadata_csv = str(Path(cfg.prepared_dir) / "metadata.csv")
+    metadata.to_csv(metadata_csv, index=False, encoding="utf-8-sig")
     product_col = "product_fine" if cfg.product_granularity == "fine" else "product_coarse"
-    create_data_split(metadata_csv, cfg, product_col=product_col)
+    split = create_data_split(metadata_csv, cfg, product_col=product_col)
+    convert_all(
+        metadata, cfg.prepared_dir, cfg, fit_indices=split["train_idx"]
+    )
 
 
 def _build_cfg(base_cfg: Dict, run_name: str, rt_bins: int, mz_bins: int, epochs_override: int | None):

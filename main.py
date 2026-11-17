@@ -17,17 +17,34 @@ from config import Config
 
 def cmd_prepare(cfg):
     from data_prepare import scan_dataset, convert_all
-    from dataset import create_data_split
+    from dataset import audit_batch_split, create_data_split
     metadata = scan_dataset(cfg.dataset_root)
     print("\n产品分布:")
     print(metadata["code"].value_counts().to_string())
-    convert_all(metadata, cfg.prepared_dir, cfg)
-
-    # 创建固定数据划分
+    # 必须先划分批次，再拟合任何数据驱动的预处理（尤其是 PCA）。
+    # 先写入不含 tensor_path 的临时元数据；create_data_split 只依赖样本标签与批次。
+    prepared_dir = Path(cfg.prepared_dir)
+    prepared_dir.mkdir(parents=True, exist_ok=True)
     metadata_csv = str(Path(cfg.prepared_dir) / "metadata.csv")
+    metadata.to_csv(metadata_csv, index=False, encoding="utf-8-sig")
     product_col = ("product_fine" if cfg.product_granularity == "fine"
                    else "product_coarse")
-    create_data_split(metadata_csv, cfg, product_col=product_col)
+    split = create_data_split(metadata_csv, cfg, product_col=product_col)
+
+    # 转换全部样本，但 PCA/其他需拟合的预处理严格只看 train_idx。
+    convert_all(
+        metadata,
+        cfg.prepared_dir,
+        cfg,
+        fit_indices=split["train_idx"],
+    )
+
+    audit = audit_batch_split(metadata_csv, split, product_col=product_col)
+    if not audit["is_valid"]:
+        raise RuntimeError(f"批次划分审计失败: {audit['errors']}")
+    (prepared_dir / "split_audit.json").write_text(
+        json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
 
 def cmd_train(cfg):
@@ -131,7 +148,10 @@ def cmd_interpret(cfg, fold_idx=0, sample_idx=0):
     """对指定样本做 Grad-CAM 解释 (基于嵌入距离)。"""
     from dataset import GCMSDataset, load_data_split
     from models import GCMSConsistencyNet
-    from interpret import GradCAM, find_top_regions, plot_interpretation
+    from interpret import (
+        GradCAM, find_top_regions, plot_interpretation,
+        validate_regions_by_occlusion,
+    )
     from register import PrototypeStore
 
     from config import get_device
@@ -191,24 +211,60 @@ def cmd_interpret(cfg, fold_idx=0, sample_idx=0):
         grid_info = json.load(f)
 
     rt_range = cfg.rt_range or (0.0, 40.0)
-    mz_range = tuple(grid_info.get("mz_range", cfg.mz_range))
+    pca_precomputed = bool(grid_info.get("input_pca_precomputed", False))
+    if pca_precomputed:
+        fit_scope = str(grid_info.get("input_pca_fit_scope", "unknown"))
+        if (bool(getattr(cfg, "require_train_only_preprocessing", True))
+                and fit_scope not in {"train_idx_only", "training_samples_only"}):
+            raise RuntimeError(
+                f"拒绝解释拟合范围不安全的 PCA 数据: {fit_scope!r}"
+            )
+        spectral_axis_kind = "pc"
+        spectral_range = (1.0, float(cam.shape[1]))
+        print("  注意: 当前输入横轴是 PCA component，不是实际 m/z；"
+              "程序不会将其误报为诊断离子。")
+    else:
+        spectral_axis_kind = "mz"
+        spectral_range = tuple(grid_info.get("mz_range", cfg.mz_range))
 
-    regions = find_top_regions(cam, rt_range, mz_range, top_k=10)
+    regions = find_top_regions(
+        cam, rt_range, spectral_range, top_k=10,
+        spectral_axis_kind=spectral_axis_kind,
+    )
     print(f"\n样本 {sample['sample_id']} 的预测结果:")
     if pred_class:
         print(f"  产品识别: {pred_class}")
         print(f"  一致性分数: {score:.4f}")
     print(f"\n  Top-10 关键区域:")
     for j, r in enumerate(regions):
+        spectral_text = (
+            f"m/z={r['mz']:.1f}" if spectral_axis_kind == "mz"
+            else f"PC={r['component']:.0f}"
+        )
         print(f"    {j+1}. RT={r['rt']:.2f} min, "
-              f"m/z={r['mz']:.1f}, importance={r['importance']:.3f}")
+              f"{spectral_text}, importance={r['importance']:.3f}")
+
+    if spectral_axis_kind == "mz" and pred_result and proto_store.num_classes > 0:
+        occlusion = validate_regions_by_occlusion(
+            model, x, target_proto, regions, rt_range, spectral_range
+        )
+        print("\n  原始 RT×m/z 区域遮挡验证（score_drop 越大越重要）:")
+        for j, r in enumerate(occlusion[:10]):
+            print(f"    {j+1}. RT={r['rt']:.2f} min, m/z={r['mz']:.1f}, "
+                  f"score_drop={r['score_drop']:.4f}")
+        interpretation_dir = Path(cfg.output_dir) / "interpretations"
+        interpretation_dir.mkdir(parents=True, exist_ok=True)
+        (interpretation_dir / f"occlusion_{sample['sample_id']}.json").write_text(
+            json.dumps(occlusion, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
 
     x_np = sample["input"].numpy()
-    plot_interpretation(x_np, cam, rt_range, mz_range,
+    plot_interpretation(x_np, cam, rt_range, spectral_range,
                         sample_id=sample["sample_id"],
                         consistency_score=score,
                         pred_class=pred_class,
-                        save_dir=Path(cfg.output_dir) / "interpretations")
+                        save_dir=Path(cfg.output_dir) / "interpretations",
+                        spectral_axis_kind=spectral_axis_kind)
     print(f"解释图已保存")
 
 

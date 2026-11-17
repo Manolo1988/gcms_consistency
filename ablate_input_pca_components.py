@@ -105,7 +105,18 @@ def _ensure_prepared_dir(
         print(f"[PCA-ABLATE] PREPARE comp={comp} dir={prepared_dir}")
         print("=" * 88)
         metadata = scan_dataset(cfg_prep.dataset_root)
-        convert_all(metadata, str(prepared_dir), cfg_prep)
+        prepared_dir.mkdir(parents=True, exist_ok=True)
+        metadata_csv = prepared_dir / "metadata.csv"
+        metadata.to_csv(metadata_csv, index=False, encoding="utf-8-sig")
+        product_col = ("product_fine" if cfg_prep.product_granularity == "fine"
+                       else "product_coarse")
+        split = create_data_split(
+            str(metadata_csv), cfg_prep, product_col=product_col
+        )
+        convert_all(
+            metadata, str(prepared_dir), cfg_prep,
+            fit_indices=split["train_idx"],
+        )
         prepared_now = True
 
     cfg_split = _make_cfg(base_cfg)
@@ -114,7 +125,8 @@ def _ensure_prepared_dir(
     cfg_split.input_raw_pca_components = int(comp)
     metadata_csv = str(prepared_dir / "metadata.csv")
     product_col = "product_fine" if cfg_split.product_granularity == "fine" else "product_coarse"
-    create_data_split(metadata_csv, cfg_split, product_col=product_col)
+    if not (prepared_dir / "split.json").exists():
+        create_data_split(metadata_csv, cfg_split, product_col=product_col)
 
     return prepared_dir, prepared_now
 
