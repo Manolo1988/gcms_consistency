@@ -144,6 +144,7 @@ celerybeat.pid
 .env
 .envrc
 .venv
+.venv_cuda
 env/
 venv/
 ENV/
