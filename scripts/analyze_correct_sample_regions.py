@@ -1,9 +1,10 @@
-"""Explain correctly classified spectra with pairwise RT×m/z background replacement.
+"""Explain correctly classified spectra with target-vs-rest RT×m/z occlusion.
 
-Candidate regions are discovered from training-split spectra, within shared
-batches. Interventions are evaluated only on Setting-A test predictions that
-are correct for the target product. This is a model-sensitivity analysis, not
-chemical identification or proof of causality.
+Regions are discovered from training-split spectra without selecting a single
+competitor. Interventions are evaluated on correctly classified Setting-A test
+spectra using all class prototype distances and predicted-label transitions.
+This is a model-sensitivity analysis, not chemical identification or proof of
+causality.
 """
 
 import argparse
@@ -22,8 +23,7 @@ from register import PrototypeStore
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PREPARED = ROOT / "new_prepared_data_preproc_v1/representations/dual_channel_no_pca"
 DEFAULT_MODELS = ROOT / "new_result/experiments/A_original_2loss_noRJD_seeds_20261027_130244/output"
-DEFAULT_OUTPUT = ROOT / "new_result/experiments/correct_sample_regions_mult_product_20261127/output"
-DEFAULT_PAIRS = ("HRY:H99", "HRY:H88", "H99:H88", "H88:H99", "YJD:HYZ", "HYZ:YJD")
+DEFAULT_OUTPUT = ROOT / "new_result/experiments/correct_sample_regions_one_vs_rest_20261128/output"
 REGION_HEIGHT = 16
 REGION_WIDTH = 5
 N_CANDIDATES = 8
@@ -40,16 +40,6 @@ def load_tensor(metadata_dir, tensor_path):
             path = metadata_dir / "tensors" / Path(*parts[parts.index("tensors") + 1 :])
     with np.load(path) as data:
         return data["tensor"].astype(np.float32)
-
-
-def parse_pairs(values):
-    pairs = []
-    for value in values:
-        parts = value.split(":")
-        if len(parts) != 2 or not all(parts):
-            raise argparse.ArgumentTypeError(f"Invalid product pair {value!r}; use TARGET:COMPETITOR")
-        pairs.append(tuple(parts))
-    return pairs
 
 
 def region_coordinates(rt_start_bin, mz_start_bin, cfg):
@@ -69,73 +59,84 @@ def region_coordinates(rt_start_bin, mz_start_bin, cfg):
     }
 
 
-def patch_difference_map(metadata_dir, discovery, target, competitor, cfg):
-    """Compare channel 0 on the model's physical RT×m/z grid within shared batches."""
-    shared_batches = sorted(set(discovery.loc[discovery.product_fine == target, "batch_name"]) &
-                            set(discovery.loc[discovery.product_fine == competitor, "batch_name"]))
-    per_batch = []
-    per_batch_signal = []
-    batch_counts = {}
-    for batch in shared_batches:
-        a_rows = discovery[(discovery.product_fine == target) & (discovery.batch_name == batch)]
-        b_rows = discovery[(discovery.product_fine == competitor) & (discovery.batch_name == batch)]
-        if min(len(a_rows), len(b_rows)) < MIN_DISCOVERY_PER_BATCH:
+def target_vs_rest_difference_map(metadata_dir, discovery, target, cfg):
+    """Compare each target batch median to the equal-product-weighted rest median."""
+    products = sorted(discovery["product_fine"].unique())
+    rest_products = [product for product in products if product != target]
+    per_batch, per_batch_signal, batch_counts = [], [], {}
+    for batch in sorted(discovery["batch_name"].unique()):
+        target_rows = discovery[(discovery.product_fine == target) & (discovery.batch_name == batch)]
+        if len(target_rows) < MIN_DISCOVERY_PER_BATCH:
             continue
-        a = np.median(np.stack([load_tensor(metadata_dir, p)[0] for p in a_rows.tensor_path]), axis=0)
-        b = np.median(np.stack([load_tensor(metadata_dir, p)[0] for p in b_rows.tensor_path]), axis=0)
-        per_batch.append(np.abs(a - b))
-        per_batch_signal.append((np.maximum(a, 0) + np.maximum(b, 0)) / 2)
-        batch_counts[str(batch)] = {target: int(len(a_rows)), competitor: int(len(b_rows))}
+        other_medians, counts = [], {}
+        for product in rest_products:
+            rows = discovery[(discovery.product_fine == product) & (discovery.batch_name == batch)]
+            if len(rows) < MIN_DISCOVERY_PER_BATCH:
+                continue
+            other_medians.append(np.median(
+                np.stack([load_tensor(metadata_dir, path)[0] for path in rows.tensor_path]), axis=0))
+            counts[product] = int(len(rows))
+        if not other_medians:
+            continue
+        target_median = np.median(
+            np.stack([load_tensor(metadata_dir, path)[0] for path in target_rows.tensor_path]), axis=0)
+        # Median across product medians gives each available non-target product equal weight.
+        rest_median = np.median(np.stack(other_medians), axis=0)
+        per_batch.append(np.abs(target_median - rest_median))
+        per_batch_signal.append((np.maximum(target_median, 0) + np.maximum(rest_median, 0)) / 2)
+        batch_counts[str(batch)] = {
+            target: int(len(target_rows)), "rest_products_included": counts,
+            "n_rest_products": len(counts),
+        }
     if not per_batch:
-        raise ValueError(f"No shared batch has at least {MIN_DISCOVERY_PER_BATCH} discovery spectra for {target}/{competitor}")
-    # The per-pixel median across batches prevents one unusually large batch from dominating.
+        raise ValueError(f"No batch has enough {target} and non-target discovery spectra")
     return (np.median(np.stack(per_batch), axis=0),
             np.median(np.stack(per_batch_signal), axis=0), batch_counts)
 
 
 def select_regions(diff_map, signal_map, cfg):
-    # Integrate each small RT×m/z window; stride reduces redundant candidate scans.
     h, w = REGION_HEIGHT, REGION_WIDTH
     scores = []
     for r0 in range(0, diff_map.shape[-2] - h + 1, 8):
         for m0 in range(0, diff_map.shape[-1] - w + 1, 2):
-            score = float(diff_map[r0 : r0 + h, m0 : m0 + w].sum())
-            signal = float(signal_map[r0 : r0 + h, m0 : m0 + w].sum())
-            scores.append((score, signal, r0, m0))
+            scores.append((float(diff_map[r0:r0 + h, m0:m0 + w].sum()),
+                           float(signal_map[r0:r0 + h, m0:m0 + w].sum()), r0, m0))
     scores.sort(reverse=True)
     candidates, chosen = [], []
     for score, signal, r0, m0 in scores:
-        if all(r0 + h <= rr or rr + h <= r0 or m0 + w <= mm or mm + w <= m0 for rr, mm in chosen):
-            item = {"difference_score": score, "signal_score": signal,
-                    **region_coordinates(r0, m0, cfg)}
-            item["region_id"] = len(candidates) + 1
-            candidates.append(item)
+        if all(r0 + h <= rr or rr + h <= r0 or m0 + w <= mm or mm + w <= m0
+               for rr, mm in chosen):
+            candidates.append({"difference_score": score, "signal_score": signal,
+                               **region_coordinates(r0, m0, cfg), "region_id": len(candidates) + 1})
             chosen.append((r0, m0))
             if len(candidates) >= N_CANDIDATES:
                 break
-    # Each control has the same area and a similar positive signal strength.
-    # Restrict it to the lower-difference half; record scores so match quality is visible.
-    controls, control_chosen = [], list(chosen)
-    low_difference = scores[len(scores) // 2 :]
+
+    # Keep controls nonzero, lower-difference, signal-matched, and disjoint.
+    controls, control_chosen, unmatched = [], list(chosen), []
+    low_difference = scores[len(scores) // 2:]
     for candidate in candidates:
+        candidate_signal = candidate["signal_score"]
         available = [entry for entry in low_difference
-                     if all(entry[2] + h <= rr or rr + h <= entry[2] or
-                            entry[3] + w <= mm or mm + w <= entry[3]
-                            for rr, mm in control_chosen)]
+                     if entry[1] > 1e-6 and candidate_signal > 0
+                     and 0.5 <= entry[1] / candidate_signal <= 2.0
+                     and all(entry[2] + h <= rr or rr + h <= entry[2]
+                             or entry[3] + w <= mm or mm + w <= entry[3]
+                             for rr, mm in control_chosen)]
         if not available:
-            raise ValueError("No disjoint matched-control window is available")
+            unmatched.append(candidate["region_id"])
+            continue
         score, signal, r0, m0 = min(
-            available, key=lambda entry: (abs(entry[1] - candidate["signal_score"]),
+            available, key=lambda entry: (abs(np.log(entry[1] / candidate_signal)),
                                           abs(entry[2] - candidate["rt_start_bin"])))
-        item = {"difference_score": score, "signal_score": signal,
-                **region_coordinates(r0, m0, cfg), "control_id": candidate["region_id"]}
-        controls.append(item)
+        controls.append({"difference_score": score, "signal_score": signal,
+                         "signal_ratio_to_candidate": signal / candidate_signal,
+                         **region_coordinates(r0, m0, cfg), "control_id": candidate["region_id"]})
         control_chosen.append((r0, m0))
-    return candidates, controls
+    return candidates, controls, unmatched
 
 
 def replace_with_local_background(sample, region):
-    """Replace a patch using nearby RT scans at the same m/z for both channels."""
     r0, m0 = region["rt_start_bin"], region["mz_start_bin"]
     r1, m1 = r0 + REGION_HEIGHT, m0 + REGION_WIDTH
     left = sample[:, max(0, r0 - REGION_HEIGHT):r0, m0:m1]
@@ -167,21 +168,18 @@ def load_seed_model(seed, model_root):
     return cfg, device, model, prototypes
 
 
-def evaluate_pair(seed, pair, candidates, controls, predictions, metadata, metadata_dir,
-                  model, prototypes, cfg, device):
-    target, competitor = pair
+def evaluate_target(seed, target, candidates, controls, predictions, metadata,
+                    metadata_dir, model, prototypes, device):
     classes = list(prototypes.class_names)
-    if target not in classes or competitor not in classes:
-        raise ValueError(f"Model seed{seed} has no prototypes for {target}/{competitor}")
-    target_idx, competitor_idx = classes.index(target), classes.index(competitor)
+    if target not in classes:
+        raise ValueError(f"Model seed{seed} has no prototype for {target}")
+    target_idx = classes.index(target)
     pred = predictions.merge(metadata[["sample_id", "tensor_path", "product_fine"]],
                              on="sample_id", validate="one_to_one")
     pred["true_class"] = pred["true_class"].astype(str)
     pred["pred_class"] = pred["pred_class"].astype(str)
-    rows = pred[(pred.true_class == target) & (pred.pred_class == target) &
-                (pred.product_fine == target) & (pred["correct"] == 1)].copy()
-    rows["pair_target"] = target
-    rows["competitor"] = competitor
+    rows = pred[(pred.true_class == target) & (pred.pred_class == target)
+                & (pred.product_fine == target) & (pred["correct"] == 1)].copy()
     records = []
     for row in rows.itertuples(index=False):
         sample = load_tensor(metadata_dir, row.tensor_path)
@@ -196,15 +194,21 @@ def evaluate_pair(seed, pair, candidates, controls, predictions, metadata, metad
                 z = model.encode(torch.from_numpy(np.stack(stack)).to(device))
                 distances = prototypes.predict(z, use_spherical=False)["all_dists"].cpu().numpy()
             for (kind, region), dists in zip(chunk, distances):
-                prediction = classes[int(np.argmin(dists))]
+                predicted = classes[int(np.argmin(dists))]
+                other_indices = [idx for idx in range(len(classes)) if idx != target_idx]
+                nearest_idx = min(other_indices, key=lambda idx: dists[idx])
                 records.append({
-                    "seed": seed, "target": target, "competitor": competitor,
-                    "sample_id": str(row.sample_id), "batch": str(row.batch_name),
-                    "intervention": kind,
+                    "seed": seed, "target": target, "sample_id": str(row.sample_id),
+                    "batch": str(row.batch_name), "intervention": kind,
                     "region_id": 0 if region is None else region.get("region_id", region.get("control_id")),
-                    "d_target": float(dists[target_idx]), "d_competitor": float(dists[competitor_idx]),
-                    "margin_target_minus_competitor": float(dists[target_idx] - dists[competitor_idx]),
-                    "predicted_product": prediction,
+                    "d_target": float(dists[target_idx]),
+                    "nearest_other_class": classes[nearest_idx],
+                    "d_nearest_other": float(dists[nearest_idx]),
+                    "margin_target_minus_nearest_other": float(dists[target_idx] - dists[nearest_idx]),
+                    "predicted_product": predicted,
+                    "all_class_distances_json": json.dumps(
+                        {name: float(distance) for name, distance in zip(classes, dists)},
+                        ensure_ascii=False),
                 })
     return records, int(len(rows))
 
@@ -215,10 +219,10 @@ def main():
     parser.add_argument("--model-output-root", type=Path, default=DEFAULT_MODELS)
     parser.add_argument("--evaluation-root", type=Path, default=DEFAULT_MODELS)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--pairs", nargs="+", default=list(DEFAULT_PAIRS), metavar="TARGET:COMPETITOR")
+    parser.add_argument("--targets", nargs="+", default=None)
     parser.add_argument("--seeds", nargs="+", type=int, default=[41, 42, 43])
     args = parser.parse_args()
-    pairs = parse_pairs(args.pairs)
+
     metadata_dir = args.prepared_dir
     metadata = pd.read_csv(metadata_dir / "metadata.csv")
     metadata["sample_id"] = metadata["sample_id"].astype(str)
@@ -226,31 +230,38 @@ def main():
     metadata["batch_name"] = metadata["batch_name"].astype(str)
     metadata = metadata[metadata["tensor_ready"].astype(str).str.lower().isin(["true", "1"])]
     discovery = metadata[metadata["split_role"].eq("train")].copy()
-
-    # Candidate screening is based only on training-split spectra; model responses use Setting-A test predictions.
     cfg = Config()
     apply_prepared_input_config(cfg)
-    region_records, control_records, response_records = [], [], []
-    pair_metadata = {}
+
     seed_models = {seed: load_seed_model(seed, args.model_output_root) for seed in args.seeds}
-    for target, competitor in pairs:
-        pair_key = f"{target}_vs_{competitor}"
-        diff_map, signal_map, batch_counts = patch_difference_map(metadata_dir, discovery, target, competitor, cfg)
-        candidates, controls = select_regions(diff_map, signal_map, cfg)
-        pair_metadata[pair_key] = {"shared_discovery_batches": batch_counts,
-                                   "candidate_regions": candidates, "matched_control_regions": controls}
-        for row in candidates:
-            region_records.append({"pair": pair_key, **row})
-        for row in controls:
-            control_records.append({"pair": pair_key, **row})
-        for seed, (seed_cfg, device, model, prototypes) in seed_models.items():
-            prediction_path = args.evaluation_root / f"seed{seed}" / "setting_a_predictions.csv"
-            predictions = pd.read_csv(prediction_path, dtype={"sample_id": str})
-            records, n_correct = evaluate_pair(seed, (target, competitor), candidates, controls,
-                                               predictions, metadata, metadata_dir, model,
-                                               prototypes, seed_cfg, device)
+    first_classes = list(next(iter(seed_models.values()))[3].class_names)
+    targets = args.targets or sorted(set(discovery["product_fine"]) & set(first_classes))
+    region_records, control_records, response_records = [], [], []
+    target_metadata = {}
+    predictions_by_seed = {
+        seed: pd.read_csv(args.evaluation_root / f"seed{seed}" / "setting_a_predictions.csv",
+                          dtype={"sample_id": str})
+        for seed in args.seeds
+    }
+
+    for target in targets:
+        diff_map, signal_map, batch_counts = target_vs_rest_difference_map(
+            metadata_dir, discovery, target, cfg)
+        candidates, controls, unmatched = select_regions(diff_map, signal_map, cfg)
+        target_metadata[target] = {
+            "discovery_batches": batch_counts,
+            "candidate_regions": candidates,
+            "matched_control_regions": controls,
+            "candidate_ids_without_valid_control": unmatched,
+        }
+        region_records.extend({"target": target, **region} for region in candidates)
+        control_records.extend({"target": target, **region} for region in controls)
+        for seed, (_, device, model, prototypes) in seed_models.items():
+            records, n_correct = evaluate_target(
+                seed, target, candidates, controls, predictions_by_seed[seed], metadata,
+                metadata_dir, model, prototypes, device)
             response_records.extend(records)
-            pair_metadata[pair_key].setdefault("correct_test_counts_by_seed", {})[str(seed)] = n_correct
+            target_metadata[target].setdefault("correct_test_counts_by_seed", {})[str(seed)] = n_correct
 
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)
@@ -259,33 +270,48 @@ def main():
     responses = pd.DataFrame(response_records)
     responses.to_csv(output / "correct_sample_responses.csv", index=False)
     if not responses.empty:
-        baseline = responses[responses.intervention == "baseline"][["seed", "target", "competitor", "sample_id", "margin_target_minus_competitor", "predicted_product"]]
-        baseline = baseline.rename(columns={"margin_target_minus_competitor": "baseline_margin", "predicted_product": "baseline_prediction"})
-        paired = responses.merge(baseline, on=["seed", "target", "competitor", "sample_id"], validate="many_to_one")
-        paired["delta_margin"] = paired.margin_target_minus_competitor - paired.baseline_margin
+        baseline = responses[responses.intervention == "baseline"][
+            ["seed", "target", "sample_id", "margin_target_minus_nearest_other",
+             "nearest_other_class", "predicted_product"]].rename(columns={
+                "margin_target_minus_nearest_other": "baseline_margin",
+                "nearest_other_class": "baseline_nearest_other_class",
+                "predicted_product": "baseline_prediction",
+            })
+        paired = responses.merge(baseline, on=["seed", "target", "sample_id"],
+                                 validate="many_to_one")
+        paired["delta_margin"] = (paired.margin_target_minus_nearest_other
+                                  - paired.baseline_margin)
         paired["prediction_changed"] = paired.predicted_product != paired.baseline_prediction
-        summary = paired.groupby(["seed", "target", "competitor", "batch", "intervention", "region_id"],
-                                 as_index=False).agg(n_samples=("sample_id", "nunique"),
-                                                     mean_baseline_margin=("baseline_margin", "mean"),
-                                                     mean_delta_margin=("delta_margin", "mean"),
-                                                     median_delta_margin=("delta_margin", "median"),
-                                                     n_prediction_changed=("prediction_changed", "sum"))
+        summary = paired.groupby(
+            ["seed", "target", "batch", "intervention", "region_id"], as_index=False
+        ).agg(n_samples=("sample_id", "nunique"),
+              mean_baseline_margin=("baseline_margin", "mean"),
+              mean_delta_margin=("delta_margin", "mean"),
+              median_delta_margin=("delta_margin", "median"),
+              n_prediction_changed=("prediction_changed", "sum"),
+              n_no_longer_target=("predicted_product", lambda values: int((values != paired.loc[values.index, "target"]).sum())))
         summary.to_csv(output / "response_summary.csv", index=False)
+        transitions = paired[paired.intervention != "baseline"].groupby(
+            ["seed", "target", "batch", "intervention", "region_id",
+             "baseline_prediction", "predicted_product"], as_index=False
+        ).agg(n_samples=("sample_id", "nunique"))
+        transitions.to_csv(output / "prediction_transitions.csv", index=False)
+
     (output / "analysis_metadata.json").write_text(json.dumps({
-        "purpose": "Correctly classified Setting-A test spectra; region discovery from training-split spectra.",
-        "interpretation_limit": "Patch occlusion measures model sensitivity, not compound identity or causality.",
-        "products_and_pairs": [list(pair) for pair in pairs], "seeds": args.seeds,
+        "purpose": "Correctly classified Setting-A test spectra; target-vs-rest region discovery from training spectra.",
+        "interpretation_limit": "Full-class transitions show model sensitivity, not chemical identity or causality.",
+        "targets": targets,
+        "seeds": args.seeds,
         "region_shape_bins": [REGION_HEIGHT, REGION_WIDTH],
         "minimum_discovery_samples_per_product_batch": MIN_DISCOVERY_PER_BATCH,
-        "candidate_selection": "Top non-overlapping channel-0 differences in the preprocessed physical RT/mz grid within shared batches.",
-        "control_selection": "Same area, lower-difference half, closest positive signal score; scores retained for auditing.",
+        "candidate_selection": "Per batch, target median versus median of available non-target product medians; non-target products are equally weighted.",
+        "control_selection": "Same area and lower-difference half; nonzero signal within 0.5x-2x candidate signal; unmatched candidates are listed.",
         "intervention": "Replace both standardized channels with the median of neighboring RT scans at the same m/z.",
-        "pairs": pair_metadata,
+        "scoring": "Record all class prototype distances, target-to-current-nearest-other margin, predicted class, and label transitions.",
+        "targets_detail": target_metadata,
     }, indent=2), encoding="utf-8")
     print(f"Saved analysis outputs to {output}")
 
 
 if __name__ == "__main__":
     main()
-
-
