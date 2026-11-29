@@ -94,7 +94,7 @@ def correct_setting_a_rows(predictions, metadata, classes):
     metadata_columns = [
         "sample_id", "product_fine", "batch_name", "tensor_path", "tensor_ready",
     ]
-    joined = predictions.merge(
+    joined = predictions.drop(columns=["batch_name"], errors="ignore").merge(
         metadata[metadata_columns], on="sample_id", how="inner", validate="one_to_one"
     )
     correct_flag = pd.to_numeric(joined["correct"], errors="coerce").fillna(0).astype(int)
