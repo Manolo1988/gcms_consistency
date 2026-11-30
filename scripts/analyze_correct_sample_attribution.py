@@ -1,22 +1,27 @@
 """Create gradient-sensitivity maps for correctly classified Setting-A spectra.
 
-The scalar score is the true class's log-softmax over all negative prototype
-distances. The signed input gradient describes local score sensitivity; it is
-not a causal effect or a chemical identification.
+Use the nearest-other prototype margin or the true class's log-softmax over
+all negative prototype distances. The signed input gradient describes local
+score sensitivity. Regions mode discovers and validates fixed positive regions
+without exporting per-sample maps.
 """
 
 import argparse
+import hashlib
 import io
 import json
 import re
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
+from scipy import ndimage
 
 from config import Config, apply_prepared_input_config, get_device, restore_saved_config
 from models import GCMSConsistencyNet
@@ -27,6 +32,26 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PREPARED = ROOT / "new_prepared_data_preproc_v1/representations/dual_channel_no_pca"
 DEFAULT_MODELS = ROOT / "new_result/experiments/A_original_2loss_noRJD_seeds_20261027_130244/output"
 CHANNEL_NAMES = ("absolute_intensity", "relative_composition")
+SCORE_MODES = {
+    "auxiliary": (
+        "target_log_softmax_distance_score",
+        "log_softmax(-all_class_distances)[true_class]; uses all classes and is not a calibrated probability.",
+    ),
+    "main": (
+        "target_margin_to_nearest_other",
+        "min(distance to each non-target prototype) - distance to true-class prototype; "
+        "larger means more support for the true class. For a tie, use the first non-target "
+        "prototype in class order for the gradient.",
+    ),
+}
+REGION_SCORES = ("main", "auxiliary")
+REGION_VIEWS = (*CHANNEL_NAMES, "combined")
+REGION_PROTOCOL = "correct_sample_regions_v1"
+POSITIVE_QUANTILE = 0.98
+MIN_REGION_CELLS = 4
+MIN_BATCH_VALIDATION = 2
+BOOTSTRAP_DRAWS = 1000
+BOOTSTRAP_SEED = 20261130
 
 
 def load_tensor(metadata_dir, tensor_path):
@@ -118,6 +143,25 @@ def correct_setting_a_rows(predictions, metadata, classes):
     return selected.sort_values(["true_class", "batch_name", "sample_id"])
 
 
+def require_matching_cohort(samples, reference_scores, seed):
+    columns = ["sample_id", "product", "batch"]
+    reference = pd.read_csv(
+        reference_scores, usecols=["seed", *columns], dtype={column: str for column in columns}
+    )
+    current = samples[["sample_id", "true_class", "batch_name"]]
+    if (
+        len(reference) != len(current)
+        or not reference["seed"].eq(seed).all()
+        or set(reference[columns].itertuples(index=False, name=None))
+        != set(current.itertuples(index=False, name=None))
+    ):
+        raise ValueError(
+            f"Selected cohort does not match {reference_scores}: "
+            f"compare seed {seed}, sample IDs, products, and batches "
+            f"({len(current)} selected spectra, {len(reference)} in reference)."
+        )
+
+
 def normalize_signed_gradient(gradient):
     """Normalize each channel independently while retaining gradient direction."""
     denominators = np.abs(gradient).sum(axis=(-2, -1), keepdims=True)
@@ -125,23 +169,47 @@ def normalize_signed_gradient(gradient):
     return normalized.astype(np.float32), denominators.reshape(-1)
 
 
-def attribution_for_sample(sample, target_idx, classes, cfg, model, prototypes, device):
+def attribution_for_sample(sample, target_idx, classes, cfg, model, prototypes, device, score_mode):
+    maps, channel_norms, distances, scores, prediction, nearest_other = sample_attributions(
+        sample, target_idx, classes, cfg, model, prototypes, device, (score_mode,)
+    )
+    return maps[score_mode], channel_norms[score_mode], distances, scores[score_mode], prediction, nearest_other
+
+
+def sample_attributions(sample, target_idx, classes, cfg, model, prototypes, device, score_modes):
     expected_shape = (cfg.in_channels, cfg.rt_bins, cfg.mz_bins)
     if sample.shape != expected_shape:
         raise ValueError(f"Tensor shape {sample.shape} does not match model input {expected_shape}")
 
     inputs = torch.from_numpy(sample).unsqueeze(0).to(device).requires_grad_(True)
     embeddings = model.encode(inputs)
-    all_distances = prototypes.predict(embeddings, use_spherical=False)["all_dists"]
-    predicted_idx = int(all_distances.detach().argmin(dim=1).item())
-    class_score = F.log_softmax(-all_distances, dim=1)[0, target_idx]
-    gradient, = torch.autograd.grad(class_score, inputs)
-
-    raw_gradient = gradient[0].detach().float().cpu().numpy()
-    normalized, channel_l1 = normalize_signed_gradient(raw_gradient)
-    distances = all_distances[0].detach().float().cpu().numpy()
-    score = float(class_score.detach().cpu())
-    return normalized, channel_l1, distances, score, classes[predicted_idx]
+    sample_distances = prototypes.predict(embeddings, use_spherical=False)["all_dists"][0]
+    predicted_idx = int(sample_distances.detach().argmin().item())
+    nearest_other_idx = None
+    score_tensors = {}
+    if "main" in score_modes:
+        target_mask = torch.arange(sample_distances.numel(), device=device) == target_idx
+        nearest_other_distance, nearest_other = sample_distances.masked_fill(
+            target_mask, float("inf")
+        ).min(dim=0)
+        score_tensors["main"] = nearest_other_distance - sample_distances[target_idx]
+        nearest_other_idx = int(nearest_other.item())
+    # Compute both score values from identical distances, including when the auxiliary map is cached.
+    score_tensors["auxiliary"] = F.log_softmax(-sample_distances, dim=0)[target_idx]
+    scores = {key: float(value.detach().cpu()) for key, value in score_tensors.items()}
+    maps, channel_norms = {}, {}
+    for index, mode in enumerate(score_modes):
+        gradient, = torch.autograd.grad(
+            score_tensors[mode], inputs, retain_graph=index < len(score_modes) - 1
+        )
+        raw_gradient = gradient[0].detach().float().cpu().numpy()
+        if not np.isfinite(raw_gradient).all():
+            raise ValueError(f"Non-finite {mode} gradient for target {classes[target_idx]}")
+        maps[mode], channel_norms[mode] = normalize_signed_gradient(raw_gradient)
+    distances = sample_distances.detach().float().cpu().numpy()
+    if not np.isfinite(distances).all():
+        raise ValueError("Non-finite prototype distances")
+    return maps, channel_norms, distances, scores, classes[predicted_idx], nearest_other_idx
 
 
 def safe_name(value):
@@ -179,14 +247,387 @@ def plot_product_maps(product, signed_mean, absolute_mean, cfg, out_path, vmax):
     plt.close(fig)
 
 
+def open_auxiliary_maps(directory, samples, seed, cfg, resources):
+    """Read the pilot archive without extracting it or putting it in the output directory."""
+    info = json.loads((directory / "analysis_metadata.json").read_text(encoding="utf-8"))
+    expected_shape = [cfg.in_channels, cfg.rt_bins, cfg.mz_bins]
+    if (
+        info.get("seed") != seed
+        or info.get("score_mode", "auxiliary") != "auxiliary"
+        or info.get("score") != SCORE_MODES["auxiliary"][1]
+        or info.get("channels") != list(CHANNEL_NAMES)
+        or info.get("input_shape_channels_rt_mz") != expected_shape
+        or info.get("rt_range_min") != list(cfg.rt_range)
+        or info.get("mz_range") != list(cfg.mz_range)
+    ):
+        raise ValueError(f"Auxiliary maps use a different seed, grid, channels, or score: {directory}")
+
+    scores_path = directory / "sample_scores.csv"
+    require_matching_cohort(samples, scores_path, seed)
+    scores = pd.read_csv(scores_path, dtype={"sample_id": str}).set_index("sample_id", verify_integrity=True)
+    index = pd.read_csv(directory / "map_index.csv", dtype=str, keep_default_na=False)
+    index = index[index["map_key"].ne("")].set_index("sample_id", verify_integrity=True)
+    archive = resources.enter_context(zipfile.ZipFile(directory / "sample_attributions.zip"))
+    archive_keys = set(archive.namelist())
+    if set(index.index) != set(scores.index) or not index["map_key"].is_unique:
+        raise ValueError(f"Auxiliary map index does not match the selected cohort: {directory}")
+    for row in samples.itertuples(index=False):
+        entry = index.loc[row.sample_id]
+        if (
+            entry["product"] != row.true_class
+            or entry["batch"] != row.batch_name
+            or entry["map_key"] not in archive_keys
+        ):
+            raise ValueError(f"Invalid auxiliary map index for {row.sample_id}: {directory}")
+    return directory, scores, index["map_key"].to_dict(), archive
+
+
+def split_region_cohort(samples):
+    """Assign sample roles before examining maps, stratified by product and batch."""
+    def priority(sample_id):
+        return hashlib.sha256(f"{REGION_PROTOCOL}|{sample_id}".encode()).hexdigest()
+
+    validation_ids = set()
+    for _, group in samples.groupby(["true_class", "batch_name"], sort=True):
+        ordered = sorted(group["sample_id"], key=priority)
+        validation_ids.update(ordered[:max(1, len(ordered) // 2)])
+    split = samples.copy()
+    split["region_role"] = np.where(split["sample_id"].isin(validation_ids), "validation", "discovery")
+    return split
+
+
+def region_sample_maps(row, target_idx, prepared_dir, classes, cfg, model, prototypes, device, auxiliary):
+    sample = load_tensor(prepared_dir, row.tensor_path)
+    modes = REGION_SCORES if auxiliary is None else ("main",)
+    maps, channel_norms, distances, scores, prediction, nearest_other = sample_attributions(
+        sample, target_idx, classes, cfg, model, prototypes, device, modes,
+    )
+    if prediction != row.pred_class:
+        raise RuntimeError(
+            f"Model/checkpoint prediction mismatch for {row.sample_id}: "
+            f"saved={row.pred_class}, recomputed={prediction}"
+        )
+
+    if auxiliary is not None:
+        _, cached_scores, cached_keys, archive = auxiliary
+        cached = cached_scores.loc[row.sample_id]
+        cached_distances = json.loads(cached["all_class_distances_json"])
+        if (
+            set(cached_distances) != set(classes)
+            or not np.allclose(distances, [cached_distances[name] for name in classes], rtol=5e-4, atol=5e-4)
+            or not np.isclose(scores["auxiliary"], cached[SCORE_MODES["auxiliary"][0]], rtol=5e-4, atol=5e-4)
+            or cached["recomputed_prediction"] != prediction
+        ):
+            raise RuntimeError(f"Auxiliary distances or score mismatch for {row.sample_id}")
+        cached_map = np.load(io.BytesIO(archive.read(cached_keys[row.sample_id])), allow_pickle=False)
+        if cached_map.shape != sample.shape or cached_map.dtype != np.float16 or not np.isfinite(cached_map).all():
+            raise ValueError(f"Unexpected auxiliary map shape, dtype, or value for {row.sample_id}")
+        maps["auxiliary"] = cached_map
+        channel_norms["auxiliary"] = [cached[f"gradient_l1_{name}"] for name in CHANNEL_NAMES]
+
+    # Use the pilot archive's precision for both scores, even when both gradients are computed together.
+    views = np.empty((len(REGION_SCORES), len(REGION_VIEWS), *sample.shape[1:]), dtype=np.float32)
+    for score_idx, mode in enumerate(REGION_SCORES):
+        views[score_idx, :2] = maps[mode].astype(np.float16, copy=False)
+        views[score_idx, 2] = views[score_idx, :2].mean(axis=0)
+    metrics = {SCORE_MODES[mode][0]: scores[mode] for mode in REGION_SCORES}
+    metrics.update({
+        "target_prototype_distance": float(distances[target_idx]),
+        "nearest_other_class": classes[nearest_other],
+        "nearest_other_distance": float(distances[nearest_other]),
+        "recomputed_prediction": prediction,
+        "all_class_distances_json": json.dumps(dict(zip(classes, map(float, distances)))),
+    })
+    for mode in REGION_SCORES:
+        for channel, norm in zip(CHANNEL_NAMES, channel_norms[mode]):
+            metrics[f"{mode}_gradient_l1_{channel}"] = float(norm)
+    return views, metrics
+
+
+def discovery_regions(discovery_maps, product, cfg):
+    """Apply one rule to every main-score view on the original model-input grid."""
+    rt_axis = np.linspace(*cfg.rt_range, cfg.rt_bins)
+    mz_axis = np.linspace(*cfg.mz_range, cfg.mz_bins)
+    records = []
+    masks = np.zeros((len(REGION_VIEWS), cfg.rt_bins, cfg.mz_bins), dtype=np.int32)
+    for view_idx, name in enumerate(REGION_VIEWS):
+        main_map = discovery_maps[0, view_idx]
+        positive = main_map[main_map > 0]
+        if not positive.size:
+            continue
+        threshold = float(np.quantile(positive, POSITIVE_QUANTILE))
+        raw_labels, n_labels = ndimage.label(main_map >= threshold)
+        counts = np.bincount(raw_labels.ravel(), minlength=n_labels + 1)
+        kept = np.flatnonzero(counts[1:] >= MIN_REGION_CELLS) + 1
+        if not kept.size:
+            continue
+        # Label in grid order, with distinct IDs across all three views for this product.
+        lookup = np.zeros(n_labels + 1, dtype=np.int32)
+        lookup[kept] = np.arange(len(records) + 1, len(records) + len(kept) + 1)
+        labels = lookup[raw_labels]
+        masks[view_idx] = labels
+        for raw_id, (rt_slice, mz_slice) in enumerate(ndimage.find_objects(raw_labels), start=1):
+            region_id = lookup[raw_id]
+            if not region_id:
+                continue
+            local_mask = labels[rt_slice, mz_slice] == region_id
+            local_maps = discovery_maps[:, view_idx, rt_slice, mz_slice]
+            records.append({
+                "product": product, "region_id": int(region_id), "view": name,
+                "n_cells": int(counts[raw_id]), "main_discovery_threshold": threshold,
+                "rt_first_bin": rt_slice.start, "rt_last_bin": rt_slice.stop - 1,
+                "mz_first_bin": mz_slice.start, "mz_last_bin": mz_slice.stop - 1,
+                "rt_min": rt_axis[rt_slice.start], "rt_max": rt_axis[rt_slice.stop - 1],
+                "mz_min": mz_axis[mz_slice.start], "mz_max": mz_axis[mz_slice.stop - 1],
+                "main_discovery_sum": local_maps[0][local_mask].sum(dtype=np.float64),
+                "auxiliary_discovery_sum": local_maps[1][local_mask].sum(dtype=np.float64),
+            })
+    return masks, records
+
+
+def region_grid_indices(masks):
+    indices = []
+    for labels in masks:
+        flat_labels = labels.ravel()
+        cells = np.flatnonzero(flat_labels)
+        indices.append((cells, flat_labels[cells]))
+    return indices
+
+
+def region_sums(views, grid_indices, n_regions):
+    scores = np.zeros((len(REGION_SCORES), n_regions), dtype=np.float64)
+    for view_idx, (cells, ids) in enumerate(grid_indices):
+        for score_idx in range(len(REGION_SCORES)):
+            values = views[score_idx, view_idx].ravel()[cells]
+            scores[score_idx] += np.bincount(ids, weights=values, minlength=n_regions + 1)[1:]
+    return scores
+
+
+def validate_regions(records, by_batch, batch_records):
+    if not records:
+        return
+    pooled = np.concatenate(list(by_batch.values()))
+    batch_medians = np.stack([np.median(values, axis=0) for values in by_batch.values()])
+    eligible_batch = np.array([len(values) >= MIN_BATCH_VALIDATION for values in by_batch.values()])
+    positive_batch = (batch_medians > 0).all(axis=1)
+    repeat_batches = (positive_batch & eligible_batch[:, None]).sum(axis=0)
+    joint_fraction = (pooled > 0).all(axis=1).mean(axis=0)
+    nonzero_same_direction = ((pooled[:, 0] * pooled[:, 1]) > 0).mean(axis=0)
+    positive_fraction = (pooled > 0).mean(axis=0)
+    pooled_median = np.median(batch_medians, axis=0)
+
+    # Resample only validation spectra within each batch and score the same fixed regions.
+    rng = np.random.default_rng(BOOTSTRAP_SEED)
+    boot = np.empty((BOOTSTRAP_DRAWS, *pooled_median.shape), dtype=np.float64)
+    for draw in range(BOOTSTRAP_DRAWS):
+        medians = [np.median(values[rng.integers(len(values), size=len(values))], axis=0)
+                   for values in by_batch.values()]
+        boot[draw] = np.median(medians, axis=0)
+    lower, upper = np.quantile(boot, [0.025, 0.975], axis=0)
+    bootstrap_both_positive = (boot > 0).all(axis=1).mean(axis=0)
+
+    for col, record in enumerate(records):
+        eligible_count = int(eligible_batch.sum())
+        repeated_in_samples = bool(
+            len(pooled) >= MIN_BATCH_VALIDATION
+            and joint_fraction[col] > 0.5
+            and (lower[:, col] > 0).all()
+        )
+        repeated_across_batches = repeated_in_samples and bool(
+            repeat_batches[col] >= 2 and repeat_batches[col] > eligible_count / 2
+        )
+        record.update({
+            "n_validation_samples": len(pooled),
+            "n_validation_batches": len(by_batch),
+            "n_batches_with_enough_validation_samples": eligible_count,
+            "n_eligible_batches_both_positive": int(repeat_batches[col]),
+            "both_positive_sample_fraction": joint_fraction[col],
+            "same_nonzero_direction_fraction": nonzero_same_direction[col],
+            "bootstrap_both_positive_fraction": bootstrap_both_positive[col],
+            "repeated_in_validation_samples": repeated_in_samples,
+            "repeated_across_validation_batches": repeated_across_batches,
+        })
+        for score_idx, mode in enumerate(REGION_SCORES):
+            record[f"{mode}_positive_sample_fraction"] = positive_fraction[score_idx, col]
+            record[f"{mode}_equal_batch_median"] = pooled_median[score_idx, col]
+            record[f"{mode}_bootstrap_lower"] = lower[score_idx, col]
+            record[f"{mode}_bootstrap_upper"] = upper[score_idx, col]
+        for batch_idx, (batch, values) in enumerate(by_batch.items()):
+            region_values = values[:, :, col]
+            batch_records.append({
+                "product": record["product"], "region_id": record["region_id"],
+                "view": record["view"], "batch": batch, "n_validation_samples": len(values),
+                "enough_validation_samples": bool(eligible_batch[batch_idx]),
+                "main_median": batch_medians[batch_idx, 0, col],
+                "auxiliary_median": batch_medians[batch_idx, 1, col],
+                "both_positive_sample_fraction": (region_values > 0).all(axis=1).mean(),
+            })
+
+
+def plot_region_discovery(product, maps, masks, records, cfg, destination):
+    fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
+    rt0, rt1 = cfg.rt_range
+    mz0, mz1 = cfg.mz_range
+    rt_half_step = (rt1 - rt0) / (2 * max(cfg.rt_bins - 1, 1))
+    mz_half_step = (mz1 - mz0) / (2 * max(cfg.mz_bins - 1, 1))
+    extent = (mz0 - mz_half_step, mz1 + mz_half_step, rt1 + rt_half_step, rt0 - rt_half_step)
+    repeated_ids = [row["region_id"] for row in records if row["repeated_across_validation_batches"]]
+    for view_idx, name in enumerate(REGION_VIEWS):
+        shown = np.isin(masks[view_idx], repeated_ids)
+        # Highlight accepted region cells on top of the same discovery maps for both scores.
+        overlay = np.zeros((*shown.shape, 4), dtype=np.float32)
+        overlay[shown] = (0.08, 0.52, 0.20, 1.0)
+        for score_idx, mode in enumerate(REGION_SCORES):
+            data = maps[score_idx, view_idx]
+            nonzero = np.abs(data[data != 0])
+            vmax = max(float(np.quantile(nonzero, 0.98)), 1e-12) if nonzero.size else 1e-12
+            ax = axes[score_idx, view_idx]
+            heatmap = ax.imshow(data, extent=extent, origin="upper", aspect="auto",
+                                cmap="coolwarm", vmin=-vmax, vmax=vmax, interpolation="nearest")
+            ax.imshow(overlay, extent=extent, origin="upper", aspect="auto", interpolation="nearest")
+            ax.set_title(f"{mode} | {name.replace('_', ' ')}")
+            ax.set_xlabel("m/z")
+            ax.set_ylabel("RT (min)")
+            fig.colorbar(heatmap, ax=ax, shrink=0.8)
+    fig.suptitle(f"{product}: discovery maps, green = repeated across validation batches")
+    fig.savefig(destination, dpi=150)
+    plt.close(fig)
+
+
+def run_region_analysis(samples, seed, prepared_dir, model_dir, prediction_path, output_dir,
+                        classes, cfg, model, prototypes, device, auxiliary):
+    if cfg.in_channels != len(CHANNEL_NAMES):
+        raise ValueError("Region analysis requires absolute intensity and relative composition channels")
+    samples = split_region_cohort(samples)
+    sample_records, region_records, batch_records, product_records = [], [], [], []
+    region_masks = {}
+
+    for product, product_rows in samples.groupby("true_class", sort=True):
+        discovered = product_rows[product_rows["region_role"].eq("discovery")]
+        validation = product_rows[product_rows["region_role"].eq("validation")]
+        target_idx = classes.index(product)
+        print(f"[Regions] {product}: {len(discovered)} discovery, {len(validation)} validation", flush=True)
+
+        def compute(row):
+            views, metrics = region_sample_maps(
+                row, target_idx, prepared_dir, classes, cfg, model, prototypes, device, auxiliary,
+            )
+            sample_records.append({
+                "seed": seed, "sample_id": row.sample_id, "product": product,
+                "batch": row.batch_name, "role": row.region_role, **metrics,
+            })
+            return views
+
+        if not discovered.empty:
+            batch_maps = []
+            for _, batch_rows in discovered.groupby("batch_name", sort=True):
+                batch_stack = np.empty(
+                    (len(batch_rows), len(REGION_SCORES), len(REGION_VIEWS), cfg.rt_bins, cfg.mz_bins),
+                    dtype=np.float32,
+                )
+                for index, row in enumerate(batch_rows.itertuples(index=False)):
+                    batch_stack[index] = compute(row)
+                batch_maps.append(np.median(batch_stack, axis=0, overwrite_input=True))
+                del batch_stack
+            discovery_maps = np.median(np.stack(batch_maps), axis=0, overwrite_input=True)
+            del batch_maps
+            masks, records = discovery_regions(discovery_maps, product, cfg)
+            region_masks[product] = masks
+            grid_indices = region_grid_indices(masks)
+        else:
+            records = []
+
+        by_batch = {}
+        for batch, batch_rows in validation.groupby("batch_name", sort=True):
+            scores = np.empty((len(batch_rows), len(REGION_SCORES), len(records)), dtype=np.float64)
+            for index, row in enumerate(batch_rows.itertuples(index=False)):
+                views = compute(row)
+                if records:
+                    scores[index] = region_sums(views, grid_indices, len(records))
+            by_batch[batch] = scores
+        validate_regions(records, by_batch, batch_records)
+        if not discovered.empty:
+            plot_region_discovery(
+                product, discovery_maps, masks, records, cfg, output_dir / f"product_{safe_name(product)}_regions.png"
+            )
+        region_records.extend(records)
+        for batch, batch_rows in product_rows.groupby("batch_name", sort=True):
+            n_validation = int(batch_rows["region_role"].eq("validation").sum())
+            product_records.append({
+                "product": product, "batch": batch, "n_correct_samples": len(batch_rows),
+                "n_discovery_samples": len(batch_rows) - n_validation, "n_validation_samples": n_validation,
+                "enough_validation_samples": n_validation >= MIN_BATCH_VALIDATION,
+            })
+        print(f"[Regions] {product}: {len(records)} candidates, "
+              f"{sum(row['repeated_across_validation_batches'] for row in records)} repeated across batches", flush=True)
+
+    pd.DataFrame(sample_records).sort_values(["product", "batch", "sample_id"]).to_csv(
+        output_dir / "sample_scores.csv", index=False
+    )
+    pd.DataFrame(product_records).to_csv(output_dir / "cohort_by_batch.csv", index=False)
+    region_columns = list(region_records[0]) if region_records else ["product", "region_id", "view"]
+    batch_columns = list(batch_records[0]) if batch_records else ["product", "region_id", "view", "batch"]
+    pd.DataFrame(region_records, columns=region_columns).to_csv(output_dir / "candidate_regions.csv", index=False)
+    pd.DataFrame(batch_records, columns=batch_columns).to_csv(output_dir / "regions_by_batch.csv", index=False)
+    np.savez_compressed(output_dir / "region_masks.npz", **region_masks)
+    (output_dir / "analysis_metadata.json").write_text(json.dumps({
+        "protocol": REGION_PROTOCOL,
+        "seed": seed,
+        "prepared_dir": str(prepared_dir),
+        "model_output_dir": str(model_dir),
+        "evaluation_predictions": str(prediction_path),
+        "auxiliary_attribution_dir": str(auxiliary[0]) if auxiliary is not None else None,
+        "n_correct_samples": len(samples),
+        "n_products": int(samples["true_class"].nunique()),
+        "n_discovery_samples": int(samples["region_role"].eq("discovery").sum()),
+        "n_validation_samples": int(samples["region_role"].eq("validation").sum()),
+        "input_shape_channels_rt_mz": [cfg.in_channels, cfg.rt_bins, cfg.mz_bins],
+        "rt_range_min": list(cfg.rt_range), "mz_range": list(cfg.mz_range),
+        "scores": {mode: SCORE_MODES[mode][1] for mode in REGION_SCORES},
+        "views": list(REGION_VIEWS),
+        "split": "Sort IDs by protocol-salted SHA256 within each product and batch. First floor(n/2) to "
+                 "validation, with singletons assigned to validation. Remaining samples go to discovery.",
+        "attribution": "Signed input gradients, L1-normalized per sample and channel, rounded to float16 "
+                       "to match the pilot archive and then cast to float32. Combined view is the "
+                       "equal-weight mean of those two normalized maps. Positive means the score locally "
+                       "increases in the direction of increasing the corresponding normalized input.",
+        "discovery": "Per-product per-batch median across discovery spectra, followed by a median across "
+                     "discovery batches. Threshold positive main-score cells in each view at the recorded "
+                     "quantile, connect by 4-neighbour adjacency and retain components meeting the size cut.",
+        "positive_quantile": POSITIVE_QUANTILE, "min_region_cells": MIN_REGION_CELLS,
+        "region_ids": "Unique within a product. The value identifies cells in its view in region_masks.npz; "
+                      "zero is outside any candidate in that view. Coordinates report first and last bin centers.",
+        "validation": "Sum signed gradients inside each fixed region per validation spectrum. Calculate "
+                      "positive direction frequencies per score and jointly. Resample validation spectra "
+                      "within each batch and summarize the median of batch medians with percentile intervals.",
+        "bootstrap_draws": BOOTSTRAP_DRAWS, "bootstrap_seed": BOOTSTRAP_SEED,
+        "min_validation_spectra_for_batch_repeat": MIN_BATCH_VALIDATION,
+        "repeated_in_validation_samples": "At least two validation spectra, more than half positive on both scores, "
+                                          "and both lower 2.5th percentiles of the bootstrap are positive.",
+        "repeated_across_validation_batches": "Meets the sample-level rule and both batch medians are "
+                                              "positive in at least two and a strict majority of eligible batches.",
+        "scope": "Held-out spectra from observed batches; descriptive local sensitivity of this model on "
+                 "correct Setting-A predictions. Bootstrap evaluates support within fixed regions.",
+        "outputs": ["sample_scores.csv", "cohort_by_batch.csv", "candidate_regions.csv", "regions_by_batch.csv",
+                    "region_masks.npz", "product_*_regions.png"],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Saved region analysis to {output_dir}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared-dir", type=Path, default=DEFAULT_PREPARED)
     parser.add_argument("--model-output-root", type=Path, default=DEFAULT_MODELS)
     parser.add_argument("--evaluation-root", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=41)
+    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions"), default="auxiliary")
+    parser.add_argument("--reference-scores", type=Path, help="Check the cohort against an earlier sample_scores.csv.")
+    parser.add_argument("--auxiliary-attribution-dir", type=Path, help="In regions mode, reuse existing auxiliary maps.")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
+    if args.auxiliary_attribution_dir is not None and args.score_mode != "regions":
+        parser.error("--auxiliary-attribution-dir requires --score-mode regions")
+    matplotlib.use("Agg")
 
     prepared_dir = args.prepared_dir.resolve()
     model_root = args.model_output_root.resolve()
@@ -210,7 +651,25 @@ def main():
         raise FileNotFoundError(f"Missing Setting-A predictions: {prediction_path}")
     predictions = pd.read_csv(prediction_path, dtype={"sample_id": str})
     samples = correct_setting_a_rows(predictions, metadata, classes)
+    reference_scores = args.reference_scores.resolve() if args.reference_scores else None
+    if reference_scores is not None:
+        require_matching_cohort(samples, reference_scores, args.seed)
 
+    if args.score_mode == "regions":
+        with ExitStack() as resources:
+            auxiliary = None
+            if args.auxiliary_attribution_dir is not None:
+                auxiliary = open_auxiliary_maps(
+                    args.auxiliary_attribution_dir.resolve(), samples, args.seed, cfg, resources
+                )
+            output_dir.mkdir(parents=True, exist_ok=True)
+            run_region_analysis(
+                samples, args.seed, prepared_dir, model_root / f"seed{args.seed}",
+                prediction_path, output_dir, classes, cfg, model, prototypes, device, auxiliary,
+            )
+        return
+
+    score_column, score_description = SCORE_MODES[args.score_mode]
     output_dir.mkdir(parents=True, exist_ok=True)
     score_records = []
     product_signed_sums = {}
@@ -224,9 +683,10 @@ def main():
             product = str(row.true_class)
             target_idx = classes.index(product)
             sample = load_tensor(prepared_dir, row.tensor_path)
-            normalized_map, gradient_l1, distances, score, recomputed_prediction = (
-                attribution_for_sample(sample, target_idx, classes, cfg, model,
-                                       prototypes, device)
+            normalized_map, gradient_l1, distances, score, recomputed_prediction, nearest_other_idx = (
+                attribution_for_sample(
+                    sample, target_idx, classes, cfg, model, prototypes, device, args.score_mode
+                )
             )
             if recomputed_prediction != str(row.pred_class):
                 raise RuntimeError(
@@ -253,12 +713,12 @@ def main():
             product_absolute_sums[product] += np.abs(normalized_map)
             product_counts[product] += 1
 
-            score_records.append({
+            score_record = {
                 "seed": args.seed,
                 "sample_id": str(row.sample_id),
                 "product": product,
                 "batch": str(row.batch_name),
-                "target_log_softmax_distance_score": score,
+                score_column: score,
                 "target_prototype_distance": float(distances[target_idx]),
                 "recomputed_prediction": recomputed_prediction,
                 "gradient_l1_absolute_intensity": float(gradient_l1[0]),
@@ -267,7 +727,11 @@ def main():
                     {name: float(distances[i]) for i, name in enumerate(classes)},
                     ensure_ascii=False,
                 ),
-            })
+            }
+            if nearest_other_idx is not None:
+                score_record["nearest_other_class"] = classes[nearest_other_idx]
+                score_record["nearest_other_distance"] = float(distances[nearest_other_idx])
+            score_records.append(score_record)
 
     product_maps = {}
     product_mean_signed_maps = {}
@@ -322,7 +786,10 @@ def main():
         "mz_range": list(map(float, cfg.mz_range)),
         "channels": list(CHANNEL_NAMES),
         "prediction_distance": "Euclidean distance to all original class prototypes; argmin matches Setting A.",
-        "score": "log_softmax(-all_class_distances)[true_class]; uses all classes and is not a calibrated probability.",
+        "score_mode": args.score_mode,
+        "score_column": score_column,
+        "score": score_description,
+        "reference_scores": str(reference_scores) if reference_scores is not None else None,
         "attribution": "Signed input gradient of the score, normalized independently to unit L1 per sample and channel.",
         "interpretation_limit": "Local model sensitivity only; no input masking, causal claim, or chemical identification.",
         "outputs": [
