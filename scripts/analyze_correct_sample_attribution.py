@@ -3,7 +3,8 @@
 Use the nearest-other prototype margin or the true class's log-softmax over
 all negative prototype distances. The signed input gradient describes local
 score sensitivity. Regions mode discovers and validates fixed positive regions
-without exporting per-sample maps.
+without exporting per-sample maps. Independent-seed mode repeats discovery
+and validation on a shared cohort and compares the resulting grid masks.
 """
 
 import argparse
@@ -13,6 +14,7 @@ import json
 import re
 import zipfile
 from contextlib import ExitStack
+from itertools import combinations
 from pathlib import Path
 
 import matplotlib
@@ -53,6 +55,7 @@ MIN_BATCH_VALIDATION = 2
 BOOTSTRAP_DRAWS = 1000
 BOOTSTRAP_SEED = 20261130
 REPLICATION_SEEDS = (41, 42, 43)
+OVERLAP_TOLERANCES = ((0, 0), (2, 0), (4, 1))  # (RT bins, m/z bins)
 
 
 def load_tensor(metadata_dir, tensor_path):
@@ -496,10 +499,11 @@ def plot_region_discovery(product, maps, masks, records, cfg, destination):
 
 
 def run_region_analysis(samples, seed, prepared_dir, model_dir, prediction_path, output_dir,
-                        classes, cfg, model, prototypes, device, auxiliary):
+                        classes, cfg, model, prototypes, device, auxiliary, *, preassigned_roles=False):
     if cfg.in_channels != len(CHANNEL_NAMES):
         raise ValueError("Region analysis requires absolute intensity and relative composition channels")
-    samples = split_region_cohort(samples)
+    if not preassigned_roles:
+        samples = split_region_cohort(samples)
     sample_records, region_records, batch_records, product_records = [], [], [], []
     region_masks = {}
 
@@ -586,8 +590,12 @@ def run_region_analysis(samples, seed, prepared_dir, model_dir, prediction_path,
         "rt_range_min": list(cfg.rt_range), "mz_range": list(cfg.mz_range),
         "scores": {mode: SCORE_MODES[mode][1] for mode in REGION_SCORES},
         "views": list(REGION_VIEWS),
-        "split": "Sort IDs by protocol-salted SHA256 within each product and batch. First floor(n/2) to "
-                 "validation, with singletons assigned to validation. Remaining samples go to discovery.",
+        "split": (
+            "Preserve the reference discovery/validation assignments after intersecting correct samples."
+            if preassigned_roles else
+            "Sort IDs by protocol-salted SHA256 within each product and batch. First floor(n/2) to "
+            "validation, with singletons assigned to validation. Remaining samples go to discovery."
+        ),
         "attribution": "Signed input gradients, L1-normalized per sample and channel, rounded to float16 "
                        "to match the pilot archive and then cast to float32. Combined view is the "
                        "equal-weight mean of those two normalized maps. Positive means the score locally "
@@ -615,7 +623,7 @@ def run_region_analysis(samples, seed, prepared_dir, model_dir, prediction_path,
     print(f"Saved region analysis to {output_dir}", flush=True)
 
 
-def load_replication_cohort(reference_dir, prepared_dir, evaluation_root, cfg):
+def load_replication_cohort(reference_dir, prepared_dir, evaluation_root, cfg, *, include_discovery=False):
     reference = json.loads((reference_dir / "analysis_metadata.json").read_text(encoding="utf-8"))
     expected = {
         "protocol": REGION_PROTOCOL, "seed": REPLICATION_SEEDS[0], "views": list(REGION_VIEWS),
@@ -631,11 +639,15 @@ def load_replication_cohort(reference_dir, prepared_dir, evaluation_root, cfg):
 
     reference_path = reference_dir / "sample_scores.csv"
     reference_rows = pd.read_csv(reference_path, dtype={"sample_id": str, "batch": str})
-    validation = reference_rows.loc[reference_rows["role"].eq("validation"), ["sample_id", "product", "batch"]]
-    if len(validation) != reference["n_validation_samples"] or not validation["sample_id"].is_unique:
-        raise ValueError(f"Invalid reference validation cohort: {reference_path}")
+    roles = ("discovery", "validation") if include_discovery else ("validation",)
+    columns = ["sample_id", "product", "batch"]
+    if include_discovery:
+        columns.append("role")
+    matched = reference_rows.loc[reference_rows["role"].isin(roles), columns].copy()
+    if (not matched["sample_id"].is_unique
+            or any(reference_rows["role"].eq(role).sum() != reference[f"n_{role}_samples"] for role in roles)):
+        raise ValueError(f"Invalid reference cohort: {reference_path}")
     metadata = pd.read_csv(prepared_dir / "metadata.csv", dtype={"sample_id": str, "batch_name": str})
-    matched = validation.copy()
     for seed in REPLICATION_SEEDS:
         prediction_path = evaluation_root / f"seed{seed}" / "setting_a_predictions.csv"
         predictions = pd.read_csv(prediction_path, dtype={"sample_id": str})
@@ -653,11 +665,11 @@ def load_replication_cohort(reference_dir, prepared_dir, evaluation_root, cfg):
 
     correctness = [f"seed{seed}_correct" for seed in REPLICATION_SEEDS]
     if not matched[correctness[0]].all():
-        raise ValueError("Reference validation labels or batches disagree with the reference predictions")
+        raise ValueError("Reference labels or batches disagree with the reference predictions")
     matched["included"] = matched[correctness].all(axis=1)
     samples = matched[matched["included"]].sort_values(["product", "batch", "sample_id"])
     if samples.empty:
-        raise ValueError("No reference validation spectra were classified correctly by all three seeds")
+        raise ValueError("No reference spectra were classified correctly by all three seeds")
     return matched, samples, reference
 
 
@@ -880,24 +892,174 @@ def run_cross_seed_replication(reference_dir, prepared_dir, evaluation_root, mod
     print(f"Saved cross-seed replication to {output_dir}", flush=True)
 
 
+def compare_independent_masks(seed_dirs, products):
+    """Compare grid cells in each direction because discovered regions can split or merge."""
+    rows, region_counts = [], []
+    with ExitStack() as resources:
+        archives = {seed: resources.enter_context(np.load(directory / "region_masks.npz", allow_pickle=False))
+                    for seed, directory in seed_dirs.items()}
+        tables = {seed: pd.read_csv(directory / "candidate_regions.csv") for seed, directory in seed_dirs.items()}
+        for product in products:
+            labels = {seed: archive[product] for seed, archive in archives.items()}
+            product_tables = {seed: table.loc[table["product"].eq(product)] for seed, table in tables.items()}
+            for view_index, view in enumerate(REGION_VIEWS):
+                candidates, validated = {}, {}
+                for seed in seed_dirs:
+                    grid = labels[seed][view_index]
+                    regions = product_tables[seed].loc[product_tables[seed]["view"].eq(view)]
+                    stable = regions[regions["repeated_in_validation_samples"]] if len(regions) else regions
+                    candidates[seed] = grid > 0
+                    validated[seed] = np.isin(grid, stable["region_id"].to_numpy(dtype=np.int32), kind="table")
+                    region_counts.append({
+                        "product": product, "view": view, "seed": seed,
+                        "n_candidate_regions": len(regions), "n_validated_regions": len(stable),
+                        "n_candidate_cells": int(candidates[seed].sum()),
+                        "n_validated_cells": int(validated[seed].sum()),
+                    })
+                stages = {"candidate": candidates, "sample_validated": validated}
+                for rt_bins, mz_bins in OVERLAP_TOLERANCES:
+                    size = (2 * rt_bins + 1, 2 * mz_bins + 1)
+                    nearby = {stage: {seed: ndimage.maximum_filter(mask, size=size, mode="constant", cval=0)
+                                      for seed, mask in masks.items()} for stage, masks in stages.items()}
+                    for anchor in seed_dirs:
+                        others = tuple(seed for seed in seed_dirs if seed != anchor)
+                        for compared in (*combinations(others, 1), others):
+                            seed_group = (anchor, *compared)
+                            for stage, masks in stages.items():
+                                base = masks[anchor]
+                                exact = np.logical_and.reduce([masks[seed] for seed in seed_group])
+                                union = np.logical_or.reduce([masks[seed] for seed in seed_group])
+                                near = base & np.logical_and.reduce([nearby[stage][seed] for seed in compared])
+                                candidate_near = base & np.logical_and.reduce(
+                                    [nearby["candidate"][seed] for seed in compared]
+                                )
+                                n_base, n_exact, n_near, n_union, n_candidate_near = map(
+                                    int, (base.sum(), exact.sum(), near.sum(), union.sum(), candidate_near.sum())
+                                )
+                                rows.append({
+                                    "product": product, "view": view, "stage": stage, "anchor_seed": anchor,
+                                    "compared_seeds": "+".join(map(str, compared)), "n_models": len(seed_group),
+                                    "rt_tolerance_bins": rt_bins, "mz_tolerance_bins": mz_bins,
+                                    "n_anchor_cells": n_base, "n_exact_shared_cells": n_exact,
+                                    "n_exact_union_cells": n_union,
+                                    "exact_jaccard": n_exact / n_union if n_union else np.nan,
+                                    "n_near_shared_cells": n_near,
+                                    "near_coverage": n_near / n_base if n_base else np.nan,
+                                    "n_near_candidate_only_cells": n_candidate_near - n_near,
+                                    "n_outside_near_candidates_cells": n_base - n_candidate_near,
+                                })
+    return pd.DataFrame(rows), pd.DataFrame(region_counts)
+
+
+def plot_independent_overlap(overlap, destination):
+    rt_bins, mz_bins = OVERLAP_TOLERANCES[-1]
+    summary = overlap.loc[
+        overlap["view"].eq("combined") & overlap["stage"].eq("sample_validated") & overlap["n_models"].eq(3)
+        & overlap["rt_tolerance_bins"].eq(rt_bins) & overlap["mz_tolerance_bins"].eq(mz_bins)
+    ].groupby("product", sort=True).sum(numeric_only=True)
+    denominator = summary["n_anchor_cells"].replace(0, np.nan)
+    shares = [summary["n_exact_shared_cells"], summary["n_near_shared_cells"] - summary["n_exact_shared_cells"],
+              summary["n_near_candidate_only_cells"], summary["n_outside_near_candidates_cells"]]
+    fig, ax = plt.subplots(figsize=(10, 5), layout="constrained")
+    bottom = np.zeros(len(summary))
+    for count, label in zip(shares, ["Exact in all seeds", "Nearby validated in both other seeds",
+                                     "Near candidates in both, without validation in both",
+                                     "No nearby candidate in at least one seed"]):
+        pct = (100 * count / denominator).fillna(0).to_numpy()
+        ax.bar(summary.index, pct, bottom=bottom, label=label)
+        bottom += pct
+    for product in summary.index[denominator.isna()]:
+        ax.text(product, 2, "N/A", ha="center")
+    ax.set(ylim=(0, 105), ylabel="Share of validated grid cells (%)",
+           title=f"Independent discovery | Combined channels | Within {rt_bins} RT bins and {mz_bins} m/z bin")
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=2, fontsize=9)
+    fig.savefig(destination, dpi=160)
+    plt.close(fig)
+
+
+def run_independent_seed_discovery(reference_dir, prepared_dir, evaluation_root, model_root, output_dir):
+    cfg = Config()
+    cfg.prepared_dir = str(prepared_dir)
+    if apply_prepared_input_config(cfg) is None:
+        raise FileNotFoundError(prepared_dir / "grid_info.json")
+    cohort, samples, reference = load_replication_cohort(
+        reference_dir, prepared_dir, evaluation_root, cfg, include_discovery=True,
+    )
+    samples = samples.rename(columns={"product": "true_class", "batch": "batch_name", "role": "region_role"})
+    products = sorted(cohort["product"].unique())
+    counts = (samples.groupby(["true_class", "region_role"]).size().unstack(fill_value=0)
+              .reindex(index=products, columns=["discovery", "validation"], fill_value=0))
+    if not counts.ge(MIN_BATCH_VALIDATION).to_numpy().all():
+        raise ValueError(f"Each product needs at least two common spectra in each role:\n{counts.to_string()}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cohort.drop(columns="tensor_path").to_csv(output_dir / "paired_cohort.csv", index=False)
+    print(f"[Independent-seed] {counts['discovery'].sum()} common discovery spectra, "
+          f"{counts['validation'].sum()} common validation spectra", flush=True)
+    seed_dirs = {}
+    for seed in REPLICATION_SEEDS:
+        cfg, device, model, prototypes = load_seed_model(seed, model_root, prepared_dir)
+        if ([cfg.in_channels, cfg.rt_bins, cfg.mz_bins] != reference["input_shape_channels_rt_mz"]
+                or list(cfg.rt_range) != reference["rt_range_min"] or list(cfg.mz_range) != reference["mz_range"]):
+            raise ValueError(f"Model input grid for seed{seed} differs from the reference region grid")
+        classes = list(prototypes.class_names)
+        if len(classes) < 2 or not set(products).issubset(classes):
+            raise ValueError(f"Missing class prototypes for seed{seed}")
+        seed_dir = output_dir / f"seed{seed}"
+        seed_dir.mkdir()
+        print(f"[Independent-seed] Discovering and validating regions for seed{seed}", flush=True)
+        run_region_analysis(
+            samples, seed, prepared_dir, model_root / f"seed{seed}",
+            evaluation_root / f"seed{seed}" / "setting_a_predictions.csv", seed_dir,
+            classes, cfg, model, prototypes, device, auxiliary=None, preassigned_roles=True,
+        )
+        seed_dirs[seed] = seed_dir
+        del model, prototypes
+
+    overlap, region_counts = compare_independent_masks(seed_dirs, products)
+    overlap.to_csv(output_dir / "overlap_by_product.csv", index=False)
+    region_counts.to_csv(output_dir / "region_counts.csv", index=False)
+    plot_independent_overlap(overlap, output_dir / "overlap_summary.png")
+    (output_dir / "analysis_metadata.json").write_text(json.dumps({
+        "protocol": "independent_seed_regions_v1", "reference_protocol": REGION_PROTOCOL,
+        "reference_dir": str(reference_dir), "seeds": list(REPLICATION_SEEDS),
+        "prepared_dir": str(prepared_dir), "model_output_root": str(model_root),
+        "evaluation_root": str(evaluation_root), "n_common_discovery": int(counts["discovery"].sum()),
+        "n_common_validation": int(counts["validation"].sum()),
+        "cohort": "Identical sample IDs across seeds, correct for all models, retaining their original roles.",
+        "overlap_tolerances_bins_rt_mz": OVERLAP_TOLERANCES,
+        "exact_jaccard": "Common exact grid cells divided by the union across the compared seeds.",
+        "near_coverage": "Fraction of anchor cells within the stated rectangular tolerance of at least one cell "
+                         "in each of the other compared masks. Neighbor cells need not coincide across masks.",
+        "near_candidate_only": "Anchor cells near candidates in every compared mask with validated proximity "
+                               "missing from at least one compared mask. Counts are zero at the candidate stage.",
+        "plot": "Counts pooled across the three choices of anchor seed, using sample-validated combined maps.",
+        "scope": "Spatial agreement of independently found regions. Proximity is a grid diagnostic.",
+        "outputs": ["paired_cohort.csv", "overlap_by_product.csv", "region_counts.csv", "overlap_summary.png",
+                    "seed*/analysis_metadata.json", "seed*/candidate_regions.csv", "seed*/region_masks.npz",
+                    "seed*/product_*_regions.png"],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Saved independent seed region comparison to {output_dir}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared-dir", type=Path, default=DEFAULT_PREPARED)
     parser.add_argument("--model-output-root", type=Path, default=DEFAULT_MODELS)
     parser.add_argument("--evaluation-root", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=41)
-    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions", "cross-seed"), default="auxiliary")
+    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions", "cross-seed", "independent-seed"), default="auxiliary")
     parser.add_argument("--reference-scores", type=Path, help="Check the cohort against an earlier sample_scores.csv.")
     parser.add_argument("--auxiliary-attribution-dir", type=Path, help="In regions mode, reuse existing auxiliary maps.")
-    parser.add_argument("--replication-reference-dir", type=Path, help="Seed41 region analysis output for cross-seed mode.")
+    parser.add_argument("--replication-reference-dir", type=Path, help="Seed41 region analysis output for either multi-seed mode.")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.auxiliary_attribution_dir is not None and args.score_mode != "regions":
         parser.error("--auxiliary-attribution-dir requires --score-mode regions")
-    if (args.score_mode == "cross-seed") != (args.replication_reference_dir is not None):
-        parser.error("--score-mode cross-seed and --replication-reference-dir must be used together")
-    if args.score_mode == "cross-seed" and (args.seed != REPLICATION_SEEDS[0] or args.reference_scores is not None):
-        parser.error("cross-seed mode uses seeds 41, 42, 43 and the reference directory's sample_scores.csv")
+    multi_seed = args.score_mode in {"cross-seed", "independent-seed"}
+    if multi_seed != (args.replication_reference_dir is not None):
+        parser.error("Provide --replication-reference-dir with either multi-seed mode")
+    if multi_seed and (args.seed != REPLICATION_SEEDS[0] or args.reference_scores is not None):
+        parser.error("Multi-seed modes use seeds 41, 42, 43 and the reference directory's sample_scores.csv")
     matplotlib.use("Agg")
 
     prepared_dir = args.prepared_dir.resolve()
@@ -907,10 +1069,9 @@ def main():
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"Output directory is not empty: {output_dir}")
 
-    if args.score_mode == "cross-seed":
-        run_cross_seed_replication(
-            args.replication_reference_dir.resolve(), prepared_dir, evaluation_root, model_root, output_dir,
-        )
+    if multi_seed:
+        runner = run_cross_seed_replication if args.score_mode == "cross-seed" else run_independent_seed_discovery
+        runner(args.replication_reference_dir.resolve(), prepared_dir, evaluation_root, model_root, output_dir)
         return
 
     cfg, device, model, prototypes = load_seed_model(
