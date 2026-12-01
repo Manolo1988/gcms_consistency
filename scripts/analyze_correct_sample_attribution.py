@@ -52,6 +52,7 @@ MIN_REGION_CELLS = 4
 MIN_BATCH_VALIDATION = 2
 BOOTSTRAP_DRAWS = 1000
 BOOTSTRAP_SEED = 20261130
+REPLICATION_SEEDS = (41, 42, 43)
 
 
 def load_tensor(metadata_dir, tensor_path):
@@ -614,19 +615,289 @@ def run_region_analysis(samples, seed, prepared_dir, model_dir, prediction_path,
     print(f"Saved region analysis to {output_dir}", flush=True)
 
 
+def load_replication_cohort(reference_dir, prepared_dir, evaluation_root, cfg):
+    reference = json.loads((reference_dir / "analysis_metadata.json").read_text(encoding="utf-8"))
+    expected = {
+        "protocol": REGION_PROTOCOL, "seed": REPLICATION_SEEDS[0], "views": list(REGION_VIEWS),
+        "input_shape_channels_rt_mz": [cfg.in_channels, cfg.rt_bins, cfg.mz_bins],
+        "rt_range_min": list(cfg.rt_range), "mz_range": list(cfg.mz_range),
+        "scores": {mode: SCORE_MODES[mode][1] for mode in REGION_SCORES},
+        "bootstrap_draws": BOOTSTRAP_DRAWS, "bootstrap_seed": BOOTSTRAP_SEED,
+        "min_validation_spectra_for_batch_repeat": MIN_BATCH_VALIDATION,
+    }
+    for field, value in expected.items():
+        if reference.get(field) != value:
+            raise ValueError(f"Reference region run has incompatible {field}: {reference_dir}")
+
+    reference_path = reference_dir / "sample_scores.csv"
+    reference_rows = pd.read_csv(reference_path, dtype={"sample_id": str, "batch": str})
+    validation = reference_rows.loc[reference_rows["role"].eq("validation"), ["sample_id", "product", "batch"]]
+    if len(validation) != reference["n_validation_samples"] or not validation["sample_id"].is_unique:
+        raise ValueError(f"Invalid reference validation cohort: {reference_path}")
+    metadata = pd.read_csv(prepared_dir / "metadata.csv", dtype={"sample_id": str, "batch_name": str})
+    matched = validation.copy()
+    for seed in REPLICATION_SEEDS:
+        prediction_path = evaluation_root / f"seed{seed}" / "setting_a_predictions.csv"
+        predictions = pd.read_csv(prediction_path, dtype={"sample_id": str})
+        correct = correct_setting_a_rows(predictions, metadata, reference_rows["product"].unique())
+        if seed == REPLICATION_SEEDS[0]:
+            require_matching_cohort(correct, reference_path, seed)
+            matched = matched.merge(correct[["sample_id", "tensor_path", "pred_class"]], on="sample_id",
+                                    how="left", validate="one_to_one")
+        keys = correct[["sample_id", "true_class", "batch_name"]].rename(
+            columns={"true_class": "product", "batch_name": "batch"}
+        )
+        keys[f"seed{seed}_correct"] = True
+        matched = matched.merge(keys, on=["sample_id", "product", "batch"], how="left", validate="one_to_one")
+        matched[f"seed{seed}_correct"] = matched[f"seed{seed}_correct"].eq(True)
+
+    correctness = [f"seed{seed}_correct" for seed in REPLICATION_SEEDS]
+    if not matched[correctness[0]].all():
+        raise ValueError("Reference validation labels or batches disagree with the reference predictions")
+    matched["included"] = matched[correctness].all(axis=1)
+    samples = matched[matched["included"]].sort_values(["product", "batch", "sample_id"])
+    if samples.empty:
+        raise ValueError("No reference validation spectra were classified correctly by all three seeds")
+    return matched, samples, reference
+
+
+def load_replication_regions(reference_dir, cfg):
+    candidates = pd.read_csv(reference_dir / "candidate_regions.csv")
+    if candidates.empty or candidates.duplicated(["product", "region_id"]).any():
+        raise ValueError(f"Reference candidates are empty or have duplicate region IDs: {reference_dir}")
+    candidates = candidates.sort_values(["product", "region_id"]).rename(columns={
+        "repeated_in_validation_samples": "reference_repeated_in_samples",
+        "repeated_across_validation_batches": "reference_repeated_across_batches",
+    })
+    geometry = ["product", "region_id", "view", "n_cells", "rt_min", "rt_max", "mz_min", "mz_max",
+                "reference_repeated_in_samples", "reference_repeated_across_batches"]
+    candidates = candidates[geometry]
+    indices = {}
+    with np.load(reference_dir / "region_masks.npz", allow_pickle=False) as archive:
+        for product, rows in candidates.groupby("product", sort=True):
+            masks = archive[product]
+            counts = rows["n_cells"].to_numpy()
+            if (masks.shape != (len(REGION_VIEWS), cfg.rt_bins, cfg.mz_bins)
+                    or not np.issubdtype(masks.dtype, np.integer)
+                    or masks.min() < 0 or masks.max() > len(rows)
+                    or not np.array_equal(rows["region_id"], np.arange(1, len(rows) + 1))):
+                raise ValueError(f"Invalid reference region mask for {product}")
+            for view, mask in zip(REGION_VIEWS, masks):
+                expected_counts = np.where(rows["view"].eq(view), counts, 0)
+                actual_counts = np.bincount(mask.ravel(), minlength=len(rows) + 1)[1:]
+                if not np.array_equal(expected_counts, actual_counts):
+                    raise ValueError(f"Mask and candidate table disagree for {product}/{view}")
+            indices[product] = region_grid_indices(masks)
+    return candidates, indices
+
+
+def score_fixed_regions(samples, candidates, indices, model_root, prepared_dir, seed, reference):
+    cfg, device, model, prototypes = load_seed_model(seed, model_root, prepared_dir)
+    if ([cfg.in_channels, cfg.rt_bins, cfg.mz_bins] != reference["input_shape_channels_rt_mz"]
+            or list(cfg.rt_range) != reference["rt_range_min"]
+            or list(cfg.mz_range) != reference["mz_range"]):
+        raise ValueError(f"Model input grid for seed{seed} differs from the reference region grid")
+    classes = list(prototypes.class_names)
+    if len(classes) < 2:
+        raise ValueError(f"At least two class prototypes are required for seed{seed}")
+    records, batch_records, sample_records = [], [], []
+    positive_spectra, positive_batches = {}, {}
+    for product, rows in samples.groupby("product", sort=True):
+        target = classes.index(product)
+        regions = candidates.loc[candidates["product"].eq(product), ["product", "region_id", "view"]]
+        current = regions.to_dict("records")
+        print(f"[Cross-seed] seed{seed} {product}: {len(rows)} spectra, {len(current)} fixed regions", flush=True)
+        by_batch = {}
+        for batch, batch_rows in rows.groupby("batch", sort=True):
+            values = np.empty((len(batch_rows), len(REGION_SCORES), len(current)), dtype=np.float64)
+            for index, row in enumerate(batch_rows.itertuples(index=False)):
+                views, metrics = region_sample_maps(
+                    row, target, prepared_dir, classes, cfg, model, prototypes, device, auxiliary=None,
+                )
+                if current:
+                    values[index] = region_sums(views, indices[product], len(current))
+                sample_records.append({"seed": seed, "sample_id": row.sample_id, "product": product,
+                                       "batch": batch, **metrics})
+            by_batch[batch] = values
+        if current:
+            validate_regions(current, by_batch, batch_records)
+            records.extend(current)
+            positive_spectra[product] = (np.concatenate(list(by_batch.values())) > 0).all(axis=1)
+            eligible = [values for values in by_batch.values() if len(values) >= MIN_BATCH_VALIDATION]
+            positive_batches[product] = np.array(
+                [(np.median(values, axis=0) > 0).all(axis=0) for values in eligible], dtype=bool,
+            ).reshape(len(eligible), len(current))
+    return records, batch_records, sample_records, positive_spectra, positive_batches
+
+
+def replication_summary(regions, cohort_by_batch):
+    summary = []
+    for (product, view), rows in regions.groupby(["product", "view"], sort=True):
+        cohort = cohort_by_batch[cohort_by_batch["product"].eq(product)]
+        n_samples = int(cohort["n_common_validation"].sum())
+        n_batches = int(cohort["eligible_batch"].sum())
+        stable_samples = rows[rows["reference_repeated_in_samples"]]
+        stable_batches = rows[rows["reference_repeated_across_batches"]]
+        row = {"product": product, "view": view, "n_fixed_regions": len(rows), "n_common_samples": n_samples,
+               "n_eligible_common_batches": n_batches,
+               "n_reference_sample_repeated": len(stable_samples),
+               "n_reference_batch_repeated": len(stable_batches)}
+        for seed in REPLICATION_SEEDS:
+            value = stable_samples[f"seed{seed}_repeated_in_validation_samples"]
+            row[f"n_seed{seed}_sample_repeated"] = int(value.sum()) if n_samples >= 2 else None
+        row["n_reproduced_across_seeds"] = int(stable_samples["reproduced_across_seeds"].sum()) if n_samples >= 2 else None
+        row["n_reproduced_across_seeds_and_batches"] = (
+            int(stable_batches["reproduced_across_seeds_and_batches"].sum()) if n_batches >= 2 else None
+        )
+        summary.append(row)
+    return pd.DataFrame(summary)
+
+
+def plot_replication_summary(summary, destination):
+    combined = summary[summary["view"].eq("combined")]
+    if combined.empty:
+        return
+    fig, axes = plt.subplots(2, 1, figsize=(10, 7), layout="constrained")
+    labels = combined["product"].to_list()
+    x = np.arange(len(labels))
+    width = 0.19
+    for index, (key, label) in enumerate([
+        *[(f"n_seed{seed}_sample_repeated", f"seed{seed}") for seed in REPLICATION_SEEDS],
+        ("n_reproduced_across_seeds", "All three seeds"),
+    ]):
+        count = combined[key].to_numpy(dtype=float)
+        denominator = combined["n_reference_sample_repeated"].replace(0, np.nan).to_numpy(dtype=float)
+        axes[0].bar(x + (index - 1.5) * width, 100 * count / denominator, width, label=label)
+    axes[0].set_title("Sample repeatability on the common validation spectra")
+    axes[0].legend(loc="upper center", ncol=4, bbox_to_anchor=(0.5, -0.12))
+    count = combined["n_reproduced_across_seeds_and_batches"].to_numpy(dtype=float)
+    denominator = combined["n_reference_batch_repeated"].replace(0, np.nan).to_numpy(dtype=float)
+    axes[1].bar(x, 100 * count / denominator, color="#34745e", width=0.55)
+    for pos, (n_passed, n_total) in enumerate(zip(count, denominator)):
+        if np.isfinite(n_passed) and np.isfinite(n_total):
+            axes[1].annotate(f"{int(n_passed)}/{int(n_total)}", (pos, 100 * n_passed / n_total),
+                             xytext=(0, 4), textcoords="offset points", ha="center")
+        else:
+            axes[1].text(pos, 3, "N/A", ha="center", color="#666666")
+    axes[1].set_title("Repeatability across all three seeds in the same eligible batches")
+    for ax in axes:
+        ax.set_xticks(x, labels)
+        ax.set_ylim(0, 112)
+        ax.set_ylabel("% of seed41 validated regions")
+        ax.grid(axis="y", alpha=0.25)
+        ax.set_axisbelow(True)
+    fig.suptitle("Fixed seed41 regions | combined view")
+    fig.savefig(destination, dpi=150)
+    plt.close(fig)
+
+
+def run_cross_seed_replication(reference_dir, prepared_dir, evaluation_root, model_root, output_dir):
+    cfg = Config()
+    cfg.prepared_dir = str(prepared_dir)
+    if apply_prepared_input_config(cfg) is None:
+        raise FileNotFoundError(prepared_dir / "grid_info.json")
+    cohort, samples, reference = load_replication_cohort(reference_dir, prepared_dir, evaluation_root, cfg)
+    candidates, indices = load_replication_regions(reference_dir, cfg)
+    cohort_by_batch = (cohort.groupby(["product", "batch"], sort=True)["included"]
+                       .agg(n_reference_validation="size", n_common_validation="sum").reset_index())
+    cohort_by_batch["eligible_batch"] = cohort_by_batch["n_common_validation"].ge(MIN_BATCH_VALIDATION)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[Cross-seed] {len(samples)}/{len(cohort)} reference validation spectra are correct for all seeds", flush=True)
+
+    results = candidates.copy()
+    all_batch_records, all_sample_records = [], []
+    common_positive_spectra, common_positive_batches = {}, {}
+    keys = ["product", "region_id", "view"]
+    stats = ["both_positive_sample_fraction", "main_equal_batch_median", "auxiliary_equal_batch_median",
+             "main_bootstrap_lower", "main_bootstrap_upper", "auxiliary_bootstrap_lower", "auxiliary_bootstrap_upper",
+             "n_eligible_batches_both_positive", "repeated_in_validation_samples", "repeated_across_validation_batches"]
+    for seed in REPLICATION_SEEDS:
+        records, batch_rows, sample_rows, positive_spectra, positive_batches = score_fixed_regions(
+            samples, candidates, indices, model_root, prepared_dir, seed, reference,
+        )
+        per_seed = pd.DataFrame(records, columns=keys + stats)
+        per_seed = per_seed.rename(columns={name: f"seed{seed}_{name}" for name in stats})
+        results = results.merge(per_seed, on=keys, how="left", validate="one_to_one")
+        all_batch_records.extend({"seed": seed, **row} for row in batch_rows)
+        all_sample_records.extend(sample_rows)
+        for product, signs in positive_spectra.items():
+            if product not in common_positive_spectra:
+                common_positive_spectra[product] = signs
+                common_positive_batches[product] = positive_batches[product]
+            else:
+                common_positive_spectra[product] &= signs
+                common_positive_batches[product] &= positive_batches[product]
+
+    results["all_seeds_both_positive_sample_fraction"] = np.nan
+    results["n_eligible_batches_all_seeds_both_positive"] = pd.Series(pd.NA, index=results.index, dtype="Int64")
+    results["n_eligible_common_batches"] = results["product"].map(
+        cohort_by_batch.groupby("product")["eligible_batch"].sum()
+    ).fillna(0).astype(int)
+    for product, signs in common_positive_spectra.items():
+        rows = results["product"].eq(product)
+        results.loc[rows, "all_seeds_both_positive_sample_fraction"] = signs.mean(axis=0)
+        results.loc[rows, "n_eligible_batches_all_seeds_both_positive"] = common_positive_batches[product].sum(axis=0)
+    passing = [f"seed{seed}_repeated_in_validation_samples" for seed in REPLICATION_SEEDS]
+    results["reproduced_across_seeds"] = (
+        results["reference_repeated_in_samples"] & results[passing].eq(True).all(axis=1)
+    )
+    joint_batch_count = results["n_eligible_batches_all_seeds_both_positive"].fillna(0)
+    results["reproduced_across_seeds_and_batches"] = (
+        results["reference_repeated_across_batches"] & results["reproduced_across_seeds"]
+        & joint_batch_count.ge(2) & joint_batch_count.gt(results["n_eligible_common_batches"] / 2)
+    )
+    summary = replication_summary(results, cohort_by_batch)
+    outputs = {
+        "replication_summary.csv": summary, "region_replication.csv": results,
+        "cohort_by_batch.csv": cohort_by_batch, "validation_cohort.csv": cohort.drop(columns="tensor_path"),
+        "regions_by_batch.csv": pd.DataFrame(all_batch_records), "sample_scores.csv": pd.DataFrame(all_sample_records),
+    }
+    for name, table in outputs.items():
+        table.to_csv(output_dir / name, index=False)
+    plot_replication_summary(summary, output_dir / "replication_summary.png")
+    (output_dir / "analysis_metadata.json").write_text(json.dumps({
+        "protocol": "fixed_region_cross_seed_v1", "reference_protocol": REGION_PROTOCOL,
+        "reference_dir": str(reference_dir), "seeds": list(REPLICATION_SEEDS),
+        "prepared_dir": str(prepared_dir), "model_output_root": str(model_root),
+        "evaluation_root": str(evaluation_root), "n_reference_validation": len(cohort),
+        "n_common_validation": len(samples), "views": list(REGION_VIEWS),
+        "attribution": reference["attribution"], "scores": reference["scores"],
+        "paired_cohort": "Reference seed41 validation sample IDs correctly classified by all three seeds, "
+                         "with the same product and batch for every seed.",
+        "regions": "All reference candidate masks are scored unchanged. The two replication flags require "
+                   "the corresponding pass in the original seed41 validation.",
+        "sample_repeat_rule_per_seed": reference["repeated_in_validation_samples"],
+        "bootstrap_draws": BOOTSTRAP_DRAWS, "bootstrap_seed": BOOTSTRAP_SEED,
+        "min_validation_spectra_for_batch_repeat": MIN_BATCH_VALIDATION,
+        "cross_seed_rule": "The original sample repeat criterion passes independently for all seeds "
+                           "on the paired cohort. The joint spectrum fraction uses the same spectra across seeds.",
+        "cross_seed_and_batch_rule": "The cross-seed rule passes and both score medians are positive "
+                                     "for all seeds in the same two or more eligible batches, representing "
+                                     "a strict majority of eligible batches.",
+        "scope": "Seed-to-seed replication of local input sensitivity in common correct spectra from observed batches.",
+        "outputs": [*outputs, "replication_summary.png"],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Saved cross-seed replication to {output_dir}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepared-dir", type=Path, default=DEFAULT_PREPARED)
     parser.add_argument("--model-output-root", type=Path, default=DEFAULT_MODELS)
     parser.add_argument("--evaluation-root", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=41)
-    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions"), default="auxiliary")
+    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions", "cross-seed"), default="auxiliary")
     parser.add_argument("--reference-scores", type=Path, help="Check the cohort against an earlier sample_scores.csv.")
     parser.add_argument("--auxiliary-attribution-dir", type=Path, help="In regions mode, reuse existing auxiliary maps.")
+    parser.add_argument("--replication-reference-dir", type=Path, help="Seed41 region analysis output for cross-seed mode.")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.auxiliary_attribution_dir is not None and args.score_mode != "regions":
         parser.error("--auxiliary-attribution-dir requires --score-mode regions")
+    if (args.score_mode == "cross-seed") != (args.replication_reference_dir is not None):
+        parser.error("--score-mode cross-seed and --replication-reference-dir must be used together")
+    if args.score_mode == "cross-seed" and (args.seed != REPLICATION_SEEDS[0] or args.reference_scores is not None):
+        parser.error("cross-seed mode uses seeds 41, 42, 43 and the reference directory's sample_scores.csv")
     matplotlib.use("Agg")
 
     prepared_dir = args.prepared_dir.resolve()
@@ -635,6 +906,12 @@ def main():
     output_dir = args.output_dir.resolve()
     if output_dir.exists() and any(output_dir.iterdir()):
         raise FileExistsError(f"Output directory is not empty: {output_dir}")
+
+    if args.score_mode == "cross-seed":
+        run_cross_seed_replication(
+            args.replication_reference_dir.resolve(), prepared_dir, evaluation_root, model_root, output_dir,
+        )
+        return
 
     cfg, device, model, prototypes = load_seed_model(
         args.seed, model_root, prepared_dir
