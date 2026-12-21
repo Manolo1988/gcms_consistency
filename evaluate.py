@@ -208,6 +208,29 @@ def _apply_eval_exclusions(records, cfg, label="records"):
     return kept
 
 
+def _maybe_drop_excluded_prototypes(proto_store, cfg):
+    """按开关从原型库副本中移除被评估口径排除的产品。
+
+    默认关闭，不改变既有行为；开启后只在本次评估内存中生效，不写回磁盘原型库，
+    模型权重和训练过程完全不变。
+    """
+    if not bool(getattr(cfg, "evaluate_drop_excluded_prototypes", False)):
+        return proto_store
+    exclude = [str(p) for p in (getattr(cfg, "evaluate_exclude_products", ()) or ())]
+    if not exclude:
+        print("  [Eval-Exclude] evaluate_drop_excluded_prototypes=True 但 "
+              "evaluate_exclude_products 为空，原型库保持不变")
+        return proto_store
+    present = [p for p in exclude if p in proto_store.class_names]
+    if not present:
+        print(f"  [Eval-Exclude] 原型库中没有被排除产品: {'/'.join(exclude)}，原型库保持不变")
+        return proto_store
+    reduced = proto_store.without_classes(present)
+    print(f"  [Eval-Exclude] 已从原型库副本移除: {'/'.join(present)}; "
+          f"剩余原型: {', '.join(reduced.class_names)}")
+    return reduced
+
+
 # ═══════════════════════════════════════════════════════════
 #  指标组 1: 产品识别 (Setting A)
 # ═══════════════════════════════════════════════════════════
@@ -791,6 +814,264 @@ def open_set_metrics(known_records, unknown_records):
     result["known_score_mean"] = float(known_scores.mean()) if len(known_scores) else float(np.nan)
     result["unknown_score_mean"] = float(unknown_scores.mean()) if len(unknown_scores) else float(np.nan)
     return result
+
+
+def _open_set_roc_point(known_scores, unknown_scores):
+    """已知 vs 未知的 AUROC、FPR@95TPR 以及 95% TPR 诊断阈值。"""
+    known = np.asarray(known_scores, dtype=np.float64)
+    unknown = np.asarray(unknown_scores, dtype=np.float64)
+    empty = {
+        "AUROC": float("nan"), "FPR95": float("nan"),
+        "threshold": float("nan"), "TPR": float("nan"), "FPR": float("nan"),
+    }
+    if len(known) == 0 or len(unknown) == 0:
+        return empty
+    labels = np.concatenate([np.ones(len(known)), np.zeros(len(unknown))])
+    scores = np.concatenate([known, unknown])
+    if len(np.unique(labels)) <= 1 or not np.isfinite(scores).all():
+        return empty
+    auroc = float(roc_auc_score(labels, scores))
+    fpr, tpr, thresholds = roc_curve(labels, scores)
+    idx_95 = min(int(np.searchsorted(tpr, 0.95)), len(fpr) - 1)
+    return {
+        "AUROC": auroc,
+        "FPR95": float(fpr[idx_95]),
+        "threshold": float(thresholds[idx_95]),
+        "TPR": float(tpr[idx_95]),
+        "FPR": float(fpr[idx_95]),
+    }
+
+
+def _score_summary(values):
+    values = np.asarray(values, dtype=np.float64)
+    if values.size == 0:
+        return {}
+    return {
+        "mean": float(values.mean()),
+        "median": float(np.median(values)),
+        "p10": float(np.percentile(values, 10)),
+        "p90": float(np.percentile(values, 90)),
+        "min": float(values.min()),
+        "max": float(values.max()),
+    }
+
+
+def _mean_finite(values):
+    clean = [float(v) for v in values if v is not None and np.isfinite(v)]
+    return float(np.mean(clean)) if clean else float("nan")
+
+
+def open_set_breakdown(known_records, unknown_records,
+                       score_key="open_set_score", threshold=None,
+                       threshold_source=None, seed=42,
+                       n_balanced_repeats=200):
+    """Setting B 细分诊断: 逐产品/逐批次 TPR 与未知误收率、宏平均 FPR95。
+
+    - threshold 为 None 时，用合并已知集 ROC 上 TPR 首次 >=95% 的诊断阈值；
+      冻结协议会传入验证集已知样本第 5 百分位阈值。
+    - 逐产品/逐批次的 accept_rate 统一用该阈值判断 score >= threshold。
+    - 宏平均: 每个已知产品分别与全部未知比一次 ROC，再对产品等权平均；
+      另有类别均衡抽样(每个已知类抽相同数量)的合并 FPR95 作为对照。
+    """
+    known_scores = np.asarray([r.get(score_key, 0.0) for r in known_records],
+                              dtype=np.float64)
+    unknown_scores = np.asarray([r.get(score_key, 0.0) for r in unknown_records],
+                                dtype=np.float64)
+    pooled = _open_set_roc_point(known_scores, unknown_scores)
+    if threshold is None:
+        threshold = pooled["threshold"]
+        threshold_source = threshold_source or "pooled_known_95pct_roc"
+    threshold = float(threshold)
+    threshold_source = threshold_source or "provided"
+
+    def group_key(record, fields):
+        return tuple(str(record.get(f, "")) for f in fields)
+
+    def record_group_rows(records, scores, fields, is_unknown):
+        buckets = {}
+        for i, record in enumerate(records):
+            buckets.setdefault(group_key(record, fields), []).append(i)
+        rows = []
+        for key in sorted(buckets):
+            idx = buckets[key]
+            s = scores[idx]
+            group_records = [records[i] for i in idx]
+            row = {f: key[j] for j, f in enumerate(fields)}
+            row["n"] = int(len(idx))
+            if is_unknown:
+                row["false_accept_rate"] = float(np.mean(s >= threshold))
+                row["accepted_n"] = int(np.sum(s >= threshold))
+                pred_counts = {}
+                for r in group_records:
+                    pred = str(r.get("pred_class", ""))
+                    pred_counts[pred] = pred_counts.get(pred, 0) + 1
+                row["pred_class_counts"] = dict(
+                    sorted(pred_counts.items(), key=lambda kv: (-kv[1], kv[0])))
+                if pred_counts:
+                    top_pred = max(pred_counts, key=lambda k: (pred_counts[k], k))
+                    row["top_pred_class"] = top_pred
+                    row["top_pred_share"] = float(pred_counts[top_pred] / len(idx))
+            else:
+                row["accept_rate"] = float(np.mean(s >= threshold))
+                row["rejected_n"] = int(np.sum(s < threshold))
+                if all("correct" in r for r in group_records):
+                    row["accuracy"] = float(np.mean([bool(r["correct"]) for r in group_records]))
+            row["score"] = _score_summary(s)
+            for extra in ("base_score", "margin_score"):
+                if group_records and all(extra in r for r in group_records):
+                    row[f"{extra}_mean"] = float(np.mean(
+                        [float(r[extra]) for r in group_records]))
+            rows.append(row)
+        return rows
+
+    known_per_product = record_group_rows(
+        known_records, known_scores, ("true_class",), is_unknown=False)
+    unknown_per_product = record_group_rows(
+        unknown_records, unknown_scores, ("true_class",), is_unknown=True)
+    known_per_batch = record_group_rows(
+        known_records, known_scores, ("true_class", "batch_name"), is_unknown=False)
+    unknown_per_batch = record_group_rows(
+        unknown_records, unknown_scores, ("true_class", "batch_name"), is_unknown=True)
+
+    # 每个已知产品单独 vs 全部未知
+    per_known_roc = []
+    for row in known_per_product:
+        product = row["true_class"]
+        mask = np.array([str(r.get("true_class", "")) == product for r in known_records])
+        point = _open_set_roc_point(known_scores[mask], unknown_scores)
+        per_known_roc.append({
+            "product": product, "n_known": int(mask.sum()),
+            "n_unknown": int(len(unknown_scores)),
+            "AUROC": point["AUROC"], "FPR95": point["FPR95"],
+        })
+
+    # 全部已知 vs 每个未知产品单独
+    per_unknown_roc = []
+    for row in unknown_per_product:
+        product = row["true_class"]
+        mask = np.array([str(r.get("true_class", "")) == product for r in unknown_records])
+        point = _open_set_roc_point(known_scores, unknown_scores[mask])
+        per_unknown_roc.append({
+            "unknown_product": product, "n_unknown": int(mask.sum()),
+            "n_known": int(len(known_scores)),
+            "AUROC": point["AUROC"], "FPR95": point["FPR95"],
+        })
+
+    macro = {
+        "known_product_mean_AUROC": _mean_finite([r["AUROC"] for r in per_known_roc]),
+        "known_product_mean_FPR95": _mean_finite([r["FPR95"] for r in per_known_roc]),
+        "unknown_product_mean_AUROC": _mean_finite([r["AUROC"] for r in per_unknown_roc]),
+        "unknown_product_mean_FPR95": _mean_finite([r["FPR95"] for r in per_unknown_roc]),
+        "known_product_macro_accept_rate": _mean_finite(
+            [r["accept_rate"] for r in known_per_product]),
+        "unknown_product_macro_false_accept_rate": _mean_finite(
+            [r["false_accept_rate"] for r in unknown_per_product]),
+    }
+
+    # 类别均衡对照: 每个已知类抽相同数量，重复 n_balanced_repeats 次
+    class_balanced = {}
+    product_indices = {}
+    for product in sorted({str(r.get("true_class", "")) for r in known_records}):
+        product_indices[product] = np.array(
+            [i for i, r in enumerate(known_records)
+             if str(r.get("true_class", "")) == product], dtype=np.int64)
+    if product_indices and len(unknown_scores) > 0 and n_balanced_repeats > 0:
+        min_per_class = min(len(idx) for idx in product_indices.values())
+        if min_per_class > 0:
+            rng = np.random.default_rng(int(seed))
+            aurocs, fpr95s = [], []
+            for _ in range(int(n_balanced_repeats)):
+                chosen = np.concatenate([
+                    rng.choice(idx, size=min_per_class, replace=False)
+                    for idx in product_indices.values()
+                ])
+                point = _open_set_roc_point(known_scores[chosen], unknown_scores)
+                aurocs.append(point["AUROC"])
+                fpr95s.append(point["FPR95"])
+            aurocs = np.asarray(aurocs, dtype=np.float64)
+            fpr95s = np.asarray(fpr95s, dtype=np.float64)
+            class_balanced = {
+                "n_per_class": int(min_per_class),
+                "n_known_per_repeat": int(min_per_class * len(product_indices)),
+                "n_unknown": int(len(unknown_scores)),
+                "repeats": int(n_balanced_repeats),
+                "seed": int(seed),
+                "AUROC_mean": float(np.nanmean(aurocs)),
+                "AUROC_std": float(np.nanstd(aurocs)),
+                "FPR95_mean": float(np.nanmean(fpr95s)),
+                "FPR95_std": float(np.nanstd(fpr95s)),
+                "FPR95_p05": float(np.nanpercentile(fpr95s, 5)),
+                "FPR95_p95": float(np.nanpercentile(fpr95s, 95)),
+            }
+
+    return {
+        "score_key": score_key,
+        "threshold": threshold,
+        "threshold_source": threshold_source,
+        "known_n": int(len(known_records)),
+        "unknown_n": int(len(unknown_records)),
+        "pooled": pooled,
+        "known_per_product": known_per_product,
+        "unknown_per_product": unknown_per_product,
+        "known_per_batch": known_per_batch,
+        "unknown_per_batch": unknown_per_batch,
+        "per_known_product_vs_all_unknown": per_known_roc,
+        "per_unknown_product_vs_all_known": per_unknown_roc,
+        "macro": macro,
+        "class_balanced_pooled": class_balanced,
+    }
+
+
+def _print_setting_b_breakdown(breakdown):
+    """打印 Setting B 细分诊断的紧凑摘要(完整明细保存在 evaluation_summary.json)。"""
+    if not breakdown:
+        return
+    print(f"  [Breakdown] threshold={breakdown['threshold']:.5f} "
+          f"({breakdown['threshold_source']})")
+    print("  Known by product (accept@thr / acc / score_mean / margin_mean):")
+    for row in breakdown["known_per_product"]:
+        acc_text = f"{row['accuracy']:.3f}" if "accuracy" in row else "n/a"
+        margin_text = (f"{row['margin_score_mean']:.3f}"
+                       if "margin_score_mean" in row else "n/a")
+        print(f"    {row['true_class']}: n={row['n']}, TPR={row['accept_rate']:.3f}, "
+              f"acc={acc_text}, score={row['score']['mean']:.3f}, margin={margin_text}")
+    print("  Unknown by product (FAR@thr / score_mean / top pred):")
+    for row in breakdown["unknown_per_product"]:
+        top_text = (f"{row.get('top_pred_class', '')}({row.get('top_pred_share', 0):.2f})")
+        print(f"    {row['true_class']}: n={row['n']}, FAR={row['false_accept_rate']:.3f}, "
+              f"score={row['score']['mean']:.3f}, top={top_text}")
+    bad_known = [row for row in breakdown["known_per_batch"]
+                 if row["accept_rate"] < 0.95]
+    if bad_known:
+        bad_known = sorted(bad_known, key=lambda r: (r["accept_rate"], r["true_class"],
+                                                     r["batch_name"]))[:15]
+        print("  Known batches with TPR<0.95 (worst first):")
+        for row in bad_known:
+            acc_text = f"{row['accuracy']:.3f}" if "accuracy" in row else "n/a"
+            print(f"    {row['true_class']}/{row['batch_name']}: n={row['n']}, "
+                  f"TPR={row['accept_rate']:.3f}, acc={acc_text}, "
+                  f"score={row['score']['mean']:.3f}")
+    bad_unknown = [row for row in breakdown["unknown_per_batch"]
+                   if row["false_accept_rate"] >= 0.5]
+    if bad_unknown:
+        bad_unknown = sorted(bad_unknown,
+                             key=lambda r: (-r["false_accept_rate"], r["true_class"],
+                                            r["batch_name"]))[:10]
+        print("  Unknown batches with FAR>=0.5 (worst first):")
+        for row in bad_unknown:
+            print(f"    {row['true_class']}/{row['batch_name']}: n={row['n']}, "
+                  f"FAR={row['false_accept_rate']:.3f}, "
+                  f"top={row.get('top_pred_class', '')}")
+    macro = breakdown["macro"]
+    print(f"  Macro: known-product AUROC={macro['known_product_mean_AUROC']:.4f}, "
+          f"FPR95={macro['known_product_mean_FPR95']:.4f}; "
+          f"unknown-product AUROC={macro['unknown_product_mean_AUROC']:.4f}, "
+          f"FPR95={macro['unknown_product_mean_FPR95']:.4f}")
+    balanced = breakdown.get("class_balanced_pooled") or {}
+    if balanced:
+        print(f"  Class-balanced ({balanced['n_per_class']}/class x{balanced['repeats']}): "
+              f"AUROC={balanced['AUROC_mean']:.4f}±{balanced['AUROC_std']:.4f}, "
+              f"FPR95={balanced['FPR95_mean']:.4f}±{balanced['FPR95_std']:.4f}")
 
 
 def apply_open_score_blend(records, base_weight=0.75, margin_weight=0.25):
@@ -1659,8 +1940,16 @@ def evaluate_setting_b(model, proto_store, loader_known, loader_unknown,
             f"FPR95={best['FPR_at_95TPR']:.4f}"
         )
 
+    breakdown = None
+    if bool(getattr(cfg, "evaluate_setting_b_breakdown", True)):
+        breakdown = open_set_breakdown(
+            known_eval_records, unknown_eval_records,
+            seed=int(getattr(cfg, "seed", 42)))
+        _print_setting_b_breakdown(breakdown)
+
     return {
         "open_set": osm,
+        "breakdown": breakdown,
         "prediction_records": [
             {"evaluation_group": "known", **record}
             for record in known_eval_records
@@ -1930,6 +2219,9 @@ def evaluate_single_model(cfg):
         proto_store.save(proto_dir)
         print(f"  [Prototype] 未找到已保存原型库，已由训练集重新注册: {proto_dir}")
 
+    # 评估口径: 可选地把被排除产品的原型也从本次评估的原型库副本中移除。
+    proto_store = _maybe_drop_excluded_prototypes(proto_store, cfg)
+
     print(f"\n{'='*60}")
     print("单模型评估")
     print(f"{'='*60}")
@@ -2003,6 +2295,16 @@ def evaluate_single_model(cfg):
             print(f"  AUROC={osm['open_set_AUROC']:.4f}, FPR95={osm['FPR_at_95TPR']:.4f}")
             print(f"  Validation threshold={osm['validation_accept_threshold']:.5f}, "
                   f"unknown false acceptance={osm['unknown_false_acceptance']:.4f}")
+            if bool(getattr(cfg, "evaluate_setting_b_breakdown", True)):
+                _b_records = result_b.get("prediction_records", [])
+                result_b["breakdown"] = open_set_breakdown(
+                    [r for r in _b_records if r.get("evaluation_group") == "known"],
+                    [r for r in _b_records if r.get("evaluation_group") == "unknown"],
+                    threshold=float(osm["validation_accept_threshold"]),
+                    threshold_source="validation_known_5pct",
+                    seed=int(getattr(cfg, "seed", 42)),
+                )
+                _print_setting_b_breakdown(result_b["breakdown"])
         else:
             result_b = evaluate_setting_b(
                 model, proto_store, loader_known, loader_unknown,
@@ -2154,6 +2456,19 @@ def _print_single_summary(result_a, result_b, result_c, cfg,
         print(f"  FPR@95TPR:         {osm['FPR_at_95TPR']:.4f}")
         print(f"  Known score mean:  {osm['known_score_mean']:.4f}")
         print(f"  Unknown score mean:{osm['unknown_score_mean']:.4f}")
+        _bd = result_b.get("breakdown") or {}
+        if _bd:
+            _macro = _bd.get("macro") or {}
+            _balanced = _bd.get("class_balanced_pooled") or {}
+            print(f"  Breakdown:         known-product mean FPR95="
+                  f"{_macro.get('known_product_mean_FPR95', float('nan')):.4f}, "
+                  f"unknown-product mean FPR95="
+                  f"{_macro.get('unknown_product_mean_FPR95', float('nan')):.4f}")
+            if _balanced:
+                print(f"  Class-balanced:    FPR95="
+                      f"{_balanced.get('FPR95_mean', float('nan')):.4f}"
+                      f"±{_balanced.get('FPR95_std', float('nan')):.4f} "
+                      f"({_balanced.get('n_per_class', 0)}/class)")
 
     if result_c:
         print("\nSetting C (少样本 — 留出产品类 N-shot 注册):")
@@ -2373,6 +2688,10 @@ def _save_single_summary(result_a, result_b, result_c, split, out_dir,
         "evaluate_exclude_products": [
             str(p) for p in (getattr(cfg, "evaluate_exclude_products", ()) or ())
         ],
+        "evaluate_drop_excluded_prototypes": bool(
+            getattr(cfg, "evaluate_drop_excluded_prototypes", False)),
+        "evaluate_setting_b_breakdown": bool(
+            getattr(cfg, "evaluate_setting_b_breakdown", True)),
         "split": {
             "known_products": split["known_products"],
             "holdout_products": split["holdout_products"],
@@ -2418,6 +2737,10 @@ def _save_single_summary(result_a, result_b, result_c, split, out_dir,
         if result_b.get("calibration"):
             summary["setting_b_calibration"] = _s_recursive(
                 result_b["calibration"]
+            )
+        if result_b.get("breakdown"):
+            summary["setting_b_breakdown"] = _s_recursive(
+                result_b["breakdown"]
             )
 
     if result_c:

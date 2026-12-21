@@ -558,6 +558,10 @@ def main():
                         help="评估时跳过 Setting B 开放集检测")
     parser.add_argument("--evaluate_exclude_products", type=str, default=None,
                         help="评估口径排除: 剔除真值属于这些产品的记录(含阈值标定), 逗号分隔, 如 RJD")
+    parser.add_argument("--drop_excluded_prototypes", action="store_true",
+                        help="评估时把 --evaluate_exclude_products 对应原型也从原型库副本移除(不改模型与磁盘原型)")
+    parser.add_argument("--no_setting_b_breakdown", action="store_true",
+                        help="关闭 Setting B 逐产品/逐批次与宏平均 FPR95 诊断输出")
     parser.add_argument("--evaluation_protocol", type=str, default=None,
                         choices=["standard", "light_cnn_v1"],
                         help="强制指定评估协议(默认沿用训练配置); "
@@ -699,6 +703,10 @@ def main():
         cfg.evaluate_exclude_products = tuple(
             p.strip() for p in args.evaluate_exclude_products.split(",") if p.strip()
         )
+    if args.drop_excluded_prototypes:
+        cfg.evaluate_drop_excluded_prototypes = True
+    if args.no_setting_b_breakdown:
+        cfg.evaluate_setting_b_breakdown = False
     if args.hard_pair_names:
         pairs = []
         for chunk in args.hard_pair_names.split(";"):

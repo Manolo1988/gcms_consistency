@@ -272,6 +272,10 @@ class Config:
     evaluate_open_set: bool = True            # 是否评估 Setting B；论文闭集/少样本流程可关闭
     # 评估口径: 剔除真值属于这些产品的记录(含验证集阈值) 默认空=不剔除
     evaluate_exclude_products: Tuple[str, ...] = ()
+    # 评估时把 evaluate_exclude_products 对应原型也从原型库副本中移除(不改模型与磁盘原型)
+    evaluate_drop_excluded_prototypes: bool = False
+    # Setting B 细分诊断: 逐产品/逐批次 TPR 与未知误收率、宏平均 FPR95 等
+    evaluate_setting_b_breakdown: bool = True
 
     # ── 增量注册微调 ─────────────────────────────────────
     finetune_epochs: int = 20                 # 微调轮数

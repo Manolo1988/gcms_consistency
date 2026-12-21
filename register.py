@@ -155,6 +155,19 @@ class PrototypeStore:
         if class_name not in self.class_names:
             self.class_names.append(class_name)
 
+    def without_classes(self, class_names):
+        """返回移除指定产品后的原型库副本(不修改当前实例)。"""
+        removed = {str(name) for name in class_names}
+        clone = PrototypeStore()
+        clone.class_names = [c for c in self.class_names if c not in removed]
+        for attr in ("prototypes", "radii", "spherical_prototypes",
+                     "spherical_radii", "_class_embeddings"):
+            source = getattr(self, attr)
+            setattr(clone, attr, {k: v for k, v in source.items() if k not in removed})
+        clone.open_score_base_weight = self.open_score_base_weight
+        clone.open_score_margin_weight = self.open_score_margin_weight
+        return clone
+
     def redistribute_on_sphere(self, max_iters=1000, lr=1e-3):
         """
         将所有已注册原型调整为超球面均匀分布 (SAIM 风格)。

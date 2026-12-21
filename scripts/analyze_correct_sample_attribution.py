@@ -56,6 +56,7 @@ BOOTSTRAP_DRAWS = 1000
 BOOTSTRAP_SEED = 20261130
 REPLICATION_SEEDS = (41, 42, 43)
 OVERLAP_TOLERANCES = ((0, 0), (2, 0), (4, 1))  # (RT bins, m/z bins)
+CONTINUOUS_TOP_FRACTIONS = (0.005, 0.01, 0.02, 0.05)
 
 
 def load_tensor(metadata_dir, tensor_path):
@@ -977,6 +978,363 @@ def plot_independent_overlap(overlap, destination):
     plt.close(fig)
 
 
+def _continuous_top_mask(values, fraction, *, positive_only):
+    values = np.asarray(values)
+    flat = values.ravel()
+    count = max(1, int(np.ceil(fraction * flat.size)))
+    ranked = flat[flat > 0] if positive_only else np.abs(flat)
+    if not ranked.size:
+        return np.zeros(values.shape, dtype=bool)
+    count = min(count, ranked.size)
+    threshold = np.partition(ranked, ranked.size - count)[ranked.size - count]
+    if positive_only:
+        return (values > 0) & (values >= threshold)
+    return np.abs(values) >= threshold
+
+
+def _positive_quantile_mask(values, quantile):
+    values = np.asarray(values)
+    positive = values[values > 0]
+    if not positive.size:
+        return np.zeros(values.shape, dtype=bool)
+    return values >= np.quantile(positive, quantile)
+
+
+def _safe_pearson(first, second):
+    first = np.asarray(first, dtype=np.float64).ravel()
+    second = np.asarray(second, dtype=np.float64).ravel()
+    first = first - first.mean()
+    second = second - second.mean()
+    denominator = np.sqrt(np.dot(first, first) * np.dot(second, second))
+    return float(np.dot(first, second) / denominator) if denominator else np.nan
+
+
+def _safe_cosine(first, second):
+    first = np.asarray(first, dtype=np.float64).ravel()
+    second = np.asarray(second, dtype=np.float64).ravel()
+    denominator = np.linalg.norm(first) * np.linalg.norm(second)
+    return float(np.dot(first, second) / denominator) if denominator else np.nan
+
+
+def _mask_jaccard(first, second):
+    union = np.count_nonzero(first | second)
+    return float(np.count_nonzero(first & second) / union) if union else np.nan
+
+
+def _near_coverage(source, target, rt_tolerance, mz_tolerance):
+    source_count = int(np.count_nonzero(source))
+    if not source_count:
+        return np.nan
+    neighborhood = ndimage.maximum_filter(
+        target.astype(np.uint8),
+        size=(2 * rt_tolerance + 1, 2 * mz_tolerance + 1),
+        mode="constant", cval=0,
+    )
+    return float(np.count_nonzero(source & neighborhood.astype(bool)) / source_count)
+
+
+def _symmetric_near_coverage(first, second, rt_tolerance, mz_tolerance):
+    directed = (
+        _near_coverage(first, second, rt_tolerance, mz_tolerance),
+        _near_coverage(second, first, rt_tolerance, mz_tolerance),
+    )
+    finite = [value for value in directed if np.isfinite(value)]
+    return float(np.mean(finite)) if finite else np.nan
+
+
+def _same_sign_near_coverage(first_mask, first_map, second_mask, second_map,
+                             rt_tolerance, mz_tolerance):
+    def directed(source_mask, source_map, target_mask, target_map):
+        total = int(np.count_nonzero(source_mask))
+        if not total:
+            return np.nan
+        covered = np.zeros(source_mask.shape, dtype=bool)
+        for sign in (-1, 1):
+            source = source_mask & (source_map * sign > 0)
+            target = target_mask & (target_map * sign > 0)
+            if np.any(target):
+                neighborhood = ndimage.maximum_filter(
+                    target.astype(np.uint8),
+                    size=(2 * rt_tolerance + 1, 2 * mz_tolerance + 1),
+                    mode="constant", cval=0,
+                )
+                covered |= source & neighborhood.astype(bool)
+        return float(np.count_nonzero(covered) / total)
+
+    values = (
+        directed(first_mask, first_map, second_mask, second_map),
+        directed(second_mask, second_map, first_mask, first_map),
+    )
+    finite = [value for value in values if np.isfinite(value)]
+    return float(np.mean(finite)) if finite else np.nan
+
+
+def _continuous_map_similarity(first, second):
+    positive_first, positive_second = np.maximum(first, 0), np.maximum(second, 0)
+    negative_first, negative_second = np.maximum(-first, 0), np.maximum(-second, 0)
+    top_first = _continuous_top_mask(first, 0.05, positive_only=False)
+    top_second = _continuous_top_mask(second, 0.05, positive_only=False)
+    high_response_union = top_first | top_second
+    return {
+        "signed_pearson_all_grid": _safe_pearson(first, second),
+        "signed_cosine_all_grid": _safe_cosine(first, second),
+        "absolute_magnitude_pearson_all_grid": _safe_pearson(np.abs(first), np.abs(second)),
+        "absolute_magnitude_cosine_all_grid": _safe_cosine(np.abs(first), np.abs(second)),
+        "positive_response_cosine_all_grid": _safe_cosine(positive_first, positive_second),
+        "negative_response_cosine_all_grid": _safe_cosine(negative_first, negative_second),
+        "signed_pearson_union_top5pct_magnitude": _safe_pearson(
+            first[high_response_union], second[high_response_union]
+        ),
+        "absolute_magnitude_cosine_union_top5pct": _safe_cosine(
+            np.abs(first[high_response_union]), np.abs(second[high_response_union])
+        ),
+        "positive_response_cosine_union_top5pct": _safe_cosine(
+            positive_first[high_response_union], positive_second[high_response_union]
+        ),
+    }
+
+
+def compare_continuous_discovery_maps(maps_by_seed, products, cfg, output_dir):
+    """Compare unthresholded, equal-batch discovery maps across seeds."""
+    similarity_rows, hotspot_rows, q98_rows = [], [], []
+    for seed_a, seed_b in combinations(REPLICATION_SEEDS, 2):
+        for product in products:
+            if product not in maps_by_seed[seed_a] or product not in maps_by_seed[seed_b]:
+                continue
+            for score_idx, score_name in enumerate(REGION_SCORES):
+                for view_idx, view_name in enumerate(REGION_VIEWS):
+                    first = maps_by_seed[seed_a][product][score_idx, view_idx]
+                    second = maps_by_seed[seed_b][product][score_idx, view_idx]
+                    if first.shape != second.shape:
+                        raise ValueError(f"Continuous map shape mismatch for {product}, {score_name}, {view_name}")
+                    shared = {
+                        "product": product, "seed_a": seed_a, "seed_b": seed_b,
+                        "score": score_name, "view": view_name,
+                    }
+                    similarity_rows.append({**shared, **_continuous_map_similarity(first, second)})
+                    q98_a = _positive_quantile_mask(first, POSITIVE_QUANTILE)
+                    q98_b = _positive_quantile_mask(second, POSITIVE_QUANTILE)
+                    for rt_tolerance, mz_tolerance in OVERLAP_TOLERANCES:
+                        q98_rows.append({
+                            **shared,
+                            "positive_quantile": POSITIVE_QUANTILE,
+                            "matches_existing_region_threshold_rule": score_name == "main",
+                            "rt_tolerance_bins": rt_tolerance,
+                            "mz_tolerance_bins": mz_tolerance,
+                            "q98_positive_cells_seed_a": int(q98_a.sum()),
+                            "q98_positive_cells_seed_b": int(q98_b.sum()),
+                            "q98_positive_exact_jaccard": _mask_jaccard(q98_a, q98_b),
+                            "q98_positive_near_coverage": _symmetric_near_coverage(
+                                q98_a, q98_b, rt_tolerance, mz_tolerance
+                            ),
+                        })
+                    for fraction in CONTINUOUS_TOP_FRACTIONS:
+                        absolute_a = _continuous_top_mask(first, fraction, positive_only=False)
+                        absolute_b = _continuous_top_mask(second, fraction, positive_only=False)
+                        positive_a = _continuous_top_mask(first, fraction, positive_only=True)
+                        positive_b = _continuous_top_mask(second, fraction, positive_only=True)
+                        exact_sign_intersection = (
+                            absolute_a & absolute_b & (first != 0) & (second != 0)
+                        )
+                        if np.any(exact_sign_intersection):
+                            same_sign_exact = float(np.mean(
+                                np.sign(first[exact_sign_intersection])
+                                == np.sign(second[exact_sign_intersection])
+                            ))
+                        else:
+                            same_sign_exact = np.nan
+                        for rt_tolerance, mz_tolerance in OVERLAP_TOLERANCES:
+                            hotspot_rows.append({
+                                **shared,
+                                "top_fraction_of_grid": fraction,
+                                "rt_tolerance_bins": rt_tolerance,
+                                "mz_tolerance_bins": mz_tolerance,
+                                "top_abs_cells_seed_a": int(absolute_a.sum()),
+                                "top_abs_cells_seed_b": int(absolute_b.sum()),
+                                "top_abs_exact_jaccard": _mask_jaccard(absolute_a, absolute_b),
+                                "top_abs_near_coverage": _symmetric_near_coverage(
+                                    absolute_a, absolute_b, rt_tolerance, mz_tolerance
+                                ),
+                                "top_abs_same_sign_exact_fraction": same_sign_exact,
+                                "top_abs_same_sign_near_coverage": _same_sign_near_coverage(
+                                    absolute_a, first, absolute_b, second,
+                                    rt_tolerance, mz_tolerance,
+                                ),
+                                "top_positive_cells_seed_a": int(positive_a.sum()),
+                                "top_positive_cells_seed_b": int(positive_b.sum()),
+                                "top_positive_exact_jaccard": _mask_jaccard(positive_a, positive_b),
+                                "top_positive_near_coverage": _symmetric_near_coverage(
+                                    positive_a, positive_b, rt_tolerance, mz_tolerance
+                                ),
+                            })
+
+    similarity = pd.DataFrame(similarity_rows)
+    hotspots = pd.DataFrame(hotspot_rows)
+    q98 = pd.DataFrame(q98_rows)
+    similarity.to_csv(output_dir / "continuous_map_pair_similarity.csv", index=False)
+    hotspots.to_csv(output_dir / "continuous_hotspot_overlap.csv", index=False)
+    q98.to_csv(output_dir / "continuous_q98_overlap.csv", index=False)
+    metric_columns = [
+        "top_abs_exact_jaccard", "top_abs_near_coverage", "top_abs_same_sign_exact_fraction",
+        "top_abs_same_sign_near_coverage", "top_positive_exact_jaccard", "top_positive_near_coverage",
+    ]
+    group_columns = [
+        "product", "score", "view", "top_fraction_of_grid", "rt_tolerance_bins", "mz_tolerance_bins",
+    ]
+    summary = (hotspots.groupby(group_columns, dropna=False)[metric_columns]
+               .agg(["median", "min", "max"]).reset_index())
+    summary.columns = [
+        "_".join(str(part) for part in column if part != "").rstrip("_")
+        if isinstance(column, tuple) else column
+        for column in summary.columns
+    ]
+    summary.to_csv(output_dir / "continuous_consistency_summary.csv", index=False)
+    q98_summary = (q98.groupby(["product", "score", "view", "rt_tolerance_bins", "mz_tolerance_bins"])
+                   [["q98_positive_exact_jaccard", "q98_positive_near_coverage"]]
+                   .agg(["median", "min", "max"]).reset_index())
+    q98_summary.columns = [
+        "_".join(str(part) for part in column if part != "").rstrip("_")
+        if isinstance(column, tuple) else column
+        for column in q98_summary.columns
+    ]
+    q98_summary.to_csv(output_dir / "continuous_q98_consistency_summary.csv", index=False)
+
+    rt0, rt1 = cfg.rt_range
+    mz0, mz1 = cfg.mz_range
+    for product in products:
+        if not all(product in maps_by_seed[seed] for seed in REPLICATION_SEEDS):
+            continue
+        for score_idx, score_name in enumerate(REGION_SCORES):
+            fig, axes = plt.subplots(
+                len(REPLICATION_SEEDS), len(REGION_VIEWS), figsize=(14, 9),
+                sharex=True, sharey=True, constrained_layout=True,
+            )
+            axes = np.asarray(axes)
+            for view_idx, view_name in enumerate(REGION_VIEWS):
+                pooled_abs = np.concatenate([
+                    np.abs(maps_by_seed[seed][product][score_idx, view_idx]).ravel()
+                    for seed in REPLICATION_SEEDS
+                ])
+                vmax = max(float(np.quantile(pooled_abs, 0.98)), 1e-12)
+                last_image = None
+                for row_idx, seed in enumerate(REPLICATION_SEEDS):
+                    data = maps_by_seed[seed][product][score_idx, view_idx]
+                    last_image = axes[row_idx, view_idx].imshow(
+                        data, origin="upper", extent=(mz0, mz1, rt1, rt0),
+                        aspect="auto", cmap="coolwarm", vmin=-vmax, vmax=vmax,
+                        interpolation="nearest",
+                    )
+                    axes[row_idx, view_idx].set_title(view_name if row_idx == 0 else "")
+                    axes[row_idx, view_idx].set_ylabel(f"seed{seed}\nRT (min)")
+                    if row_idx == len(REPLICATION_SEEDS) - 1:
+                        axes[row_idx, view_idx].set_xlabel("m/z")
+                fig.colorbar(last_image, ax=axes[:, view_idx].tolist(), shrink=0.78,
+                             label="Signed normalized gradient")
+            fig.suptitle(
+                f"{product}: {score_name} continuous maps, common color scale across seeds",
+                fontsize=14,
+            )
+            fig.savefig(output_dir / f"continuous_{score_name}_{safe_name(product)}.png", dpi=120)
+            plt.close(fig)
+    return similarity, hotspots, summary, q98, q98_summary
+
+
+def run_continuous_seed_comparison(reference_dir, prepared_dir, evaluation_root, model_root, output_dir):
+    """Recompute only shared discovery maps, then compare their continuous responses."""
+    cfg = Config()
+    cfg.prepared_dir = str(prepared_dir)
+    if apply_prepared_input_config(cfg) is None:
+        raise FileNotFoundError(prepared_dir / "grid_info.json")
+    cohort, samples, reference = load_replication_cohort(
+        reference_dir, prepared_dir, evaluation_root, cfg, include_discovery=True,
+    )
+    samples = samples.rename(columns={"product": "true_class", "batch": "batch_name", "role": "region_role"})
+    products = sorted(cohort["product"].unique())
+    counts = (samples.groupby(["true_class", "region_role"]).size().unstack(fill_value=0)
+              .reindex(index=products, columns=["discovery", "validation"], fill_value=0))
+    if not counts.ge(MIN_BATCH_VALIDATION).to_numpy().all():
+        raise ValueError(f"Each product needs at least two common spectra in each role:\n{counts.to_string()}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cohort.drop(columns="tensor_path").to_csv(output_dir / "paired_cohort.csv", index=False)
+    print(f"[Continuous-seed] {counts['discovery'].sum()} common discovery spectra; "
+          "validation spectra are not recomputed", flush=True)
+
+    maps_by_seed = {}
+    for seed in REPLICATION_SEEDS:
+        seed_cfg, device, model, prototypes = load_seed_model(seed, model_root, prepared_dir)
+        if ([seed_cfg.in_channels, seed_cfg.rt_bins, seed_cfg.mz_bins] != reference["input_shape_channels_rt_mz"]
+                or list(seed_cfg.rt_range) != reference["rt_range_min"]
+                or list(seed_cfg.mz_range) != reference["mz_range"]):
+            raise ValueError(f"Model input grid for seed{seed} differs from the reference region grid")
+        classes = list(prototypes.class_names)
+        if len(classes) < 2 or not set(products).issubset(classes):
+            raise ValueError(f"Missing class prototypes for seed{seed}")
+
+        maps_by_product = {}
+        for product, product_rows in samples.groupby("true_class", sort=True):
+            discovered = product_rows[product_rows["region_role"].eq("discovery")]
+            target_idx = classes.index(product)
+            batch_maps = []
+            for batch, batch_rows in discovered.groupby("batch_name", sort=True):
+                batch_stack = np.empty(
+                    (len(batch_rows), len(REGION_SCORES), len(REGION_VIEWS),
+                     seed_cfg.rt_bins, seed_cfg.mz_bins),
+                    dtype=np.float32,
+                )
+                for index, row in enumerate(batch_rows.itertuples(index=False)):
+                    views, _ = region_sample_maps(
+                        row, target_idx, prepared_dir, classes, seed_cfg,
+                        model, prototypes, device, auxiliary=None,
+                    )
+                    batch_stack[index] = views
+                batch_maps.append(np.median(batch_stack, axis=0, overwrite_input=True))
+                del batch_stack
+            maps_by_product[product] = np.median(np.stack(batch_maps), axis=0, overwrite_input=True)
+            del batch_maps
+            print(f"[Continuous-seed] seed{seed} {product}: {len(discovered)} discovery spectra "
+                  f"across {discovered['batch_name'].nunique()} batches", flush=True)
+        maps_by_seed[seed] = maps_by_product
+        del model, prototypes
+
+    compare_continuous_discovery_maps(maps_by_seed, products, seed_cfg, output_dir)
+    (output_dir / "analysis_metadata.json").write_text(json.dumps({
+        "protocol": "continuous_correct_sample_seed_comparison_v1",
+        "reference_protocol": REGION_PROTOCOL,
+        "reference_dir": str(reference_dir), "seeds": list(REPLICATION_SEEDS),
+        "prepared_dir": str(prepared_dir), "model_output_root": str(model_root),
+        "evaluation_root": str(evaluation_root),
+        "n_common_discovery": int(counts["discovery"].sum()),
+        "n_common_validation": int(counts["validation"].sum()),
+        "cohort": "Identical sample IDs across seeds, correct for all three models; original discovery roles retained.",
+        "prediction_check": "Every recomputed sample prediction is checked against the saved Setting-A prediction.",
+        "aggregation": "Per product-batch median across discovery spectra, followed by median across batches; "
+                        "matches the existing region-discovery aggregation.",
+        "attribution": "Signed input gradients, L1-normalized per sample and channel, rounded to float16 "
+                       "before batch aggregation. Combined view is the equal-weight mean of the two channels.",
+        "global_metrics": "Pearson and cosine similarities on signed maps, absolute magnitudes, and "
+                          "positive/negative response maps.",
+        "hotspots": "Top grid fractions by absolute response magnitude and by positive signed response; "
+                    "exact overlap and symmetric neighborhood coverage are reported separately. For the main "
+                    "score, also compares the original positive 98th-percentile threshold before connected "
+                    "components; the auxiliary score uses the same threshold as a descriptive analogue.",
+        "top_fractions_of_grid": list(CONTINUOUS_TOP_FRACTIONS),
+        "neighborhood_tolerances_bins_rt_mz": list(OVERLAP_TOLERANCES),
+        "rt_bin_width_min": float((seed_cfg.rt_range[1] - seed_cfg.rt_range[0]) / (seed_cfg.rt_bins - 1)),
+        "mz_bin_width": float((seed_cfg.mz_range[1] - seed_cfg.mz_range[0]) / (seed_cfg.mz_bins - 1)),
+        "plot_scale": "Each product/score/view uses one shared symmetric 98th-percentile absolute-value "
+                      "limit pooled across all three seeds.",
+        "interpretation": "Descriptive agreement of normalized signed input-gradient sensitivity maps; "
+                          "not a causal test of chemical feature necessity.",
+        "scope": "Correct Setting-A samples in the shared discovery cohort only; no difficult-batch analysis, "
+                 "model training, region validation, or per-sample map archive.",
+        "outputs": ["paired_cohort.csv", "continuous_map_pair_similarity.csv",
+                    "continuous_hotspot_overlap.csv", "continuous_consistency_summary.csv",
+                    "continuous_q98_overlap.csv", "continuous_q98_consistency_summary.csv",
+                    "continuous_main_*.png", "continuous_auxiliary_*.png"],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Saved continuous map comparison to {output_dir}", flush=True)
+
+
 def run_independent_seed_discovery(reference_dir, prepared_dir, evaluation_root, model_root, output_dir):
     cfg = Config()
     cfg.prepared_dir = str(prepared_dir)
@@ -1047,15 +1405,15 @@ def main():
     parser.add_argument("--model-output-root", type=Path, default=DEFAULT_MODELS)
     parser.add_argument("--evaluation-root", type=Path, default=None)
     parser.add_argument("--seed", type=int, default=41)
-    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions", "cross-seed", "independent-seed"), default="auxiliary")
+    parser.add_argument("--score-mode", choices=(*SCORE_MODES, "regions", "cross-seed", "independent-seed", "continuous-seed"), default="auxiliary")
     parser.add_argument("--reference-scores", type=Path, help="Check the cohort against an earlier sample_scores.csv.")
     parser.add_argument("--auxiliary-attribution-dir", type=Path, help="In regions mode, reuse existing auxiliary maps.")
-    parser.add_argument("--replication-reference-dir", type=Path, help="Seed41 region analysis output for either multi-seed mode.")
+    parser.add_argument("--replication-reference-dir", type=Path, help="Seed41 region analysis output for a multi-seed mode.")
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args()
     if args.auxiliary_attribution_dir is not None and args.score_mode != "regions":
         parser.error("--auxiliary-attribution-dir requires --score-mode regions")
-    multi_seed = args.score_mode in {"cross-seed", "independent-seed"}
+    multi_seed = args.score_mode in {"cross-seed", "independent-seed", "continuous-seed"}
     if multi_seed != (args.replication_reference_dir is not None):
         parser.error("Provide --replication-reference-dir with either multi-seed mode")
     if multi_seed and (args.seed != REPLICATION_SEEDS[0] or args.reference_scores is not None):
@@ -1070,7 +1428,12 @@ def main():
         raise FileExistsError(f"Output directory is not empty: {output_dir}")
 
     if multi_seed:
-        runner = run_cross_seed_replication if args.score_mode == "cross-seed" else run_independent_seed_discovery
+        runners = {
+            "cross-seed": run_cross_seed_replication,
+            "independent-seed": run_independent_seed_discovery,
+            "continuous-seed": run_continuous_seed_comparison,
+        }
+        runner = runners[args.score_mode]
         runner(args.replication_reference_dir.resolve(), prepared_dir, evaluation_root, model_root, output_dir)
         return
 
