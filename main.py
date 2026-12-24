@@ -491,6 +491,9 @@ def main():
                         help="关闭 DataLoader persistent_workers")
     parser.add_argument("--deterministic", action="store_true",
                         help="启用严格可复现训练：固定 worker/采样/CUDA 随机路径，关闭 AMP/TF32")
+    parser.add_argument("--fast_train", action="store_true",
+                        help="训练加速(仅 train)：关闭严格确定性，启用 AMP/TF32/cuDNN benchmark、"
+                             "共享内存张量缓存及快速增强随机数；batch_size 和选模规则不变")
     parser.add_argument("--main_backbone", type=str, default=None,
                         help="主干模型: gcms/transformer/resnet18/resnet50/wide_resnet50_2")
     parser.add_argument("--main_backbone_model", type=str, default=None,
@@ -734,6 +737,18 @@ def main():
         cfg.dataloader_persistent_workers = False
     if args.deterministic:
         cfg.deterministic = True
+    if args.fast_train:
+        if args.deterministic:
+            parser.error("--fast_train 与 --deterministic 不能同时使用")
+        if args.command != "train":
+            parser.error("--fast_train 仅用于 train；evaluate 会自动恢复训练保存的 GPU 加速配置")
+        cfg.deterministic = False
+        cfg.amp_enabled = True
+        cfg.allow_tf32 = True
+        cfg.cuda_benchmark = True
+        cfg.dataset_cache_in_memory = True
+        cfg.aug_fast_noise = True
+        cfg.aug_fast_mask = True
     if args.warmup_guard_enabled:
         cfg.warmup_guard_enabled = True
     if args.warmup_guard_compare_best:

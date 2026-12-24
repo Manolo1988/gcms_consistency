@@ -350,14 +350,16 @@ class Config:
     aug_rt_warp_prob: float = 0.2             # RT 扭曲触发概率(降负担)
     aug_mz_channel_drop: float = 0.05         # m/z 通道随机丢弃比例
     aug_tic_jitter: float = 0.1               # TIC 归一化抖动幅度
+    aug_fast_noise: bool = False              # 用 torch float32 生成噪声(更快, 随机流不同于 numpy)
+    aug_fast_mask: bool = False               # patch mask 随机位置批量采样(分布相同, 更快)
 
     # ── DataLoader 性能 ──────────────────────────────────
     dataloader_workers: int = 4               # 建议 4~8
     dataloader_pin_memory: bool = True
     dataloader_persistent_workers: bool = True
     dataloader_prefetch_factor: int = 2
-    dataset_cache_in_memory: bool = False     # 内存充足时缓存 npz tensor
-    dataset_cache_max_items: int = 4096        # 每个 Dataset 实例最多缓存样本数
+    dataset_cache_in_memory: bool = False     # 预读张量到跨数据集共享的只读内存缓存(fork COW)
+    dataset_cache_max_items: int = 4096        # 内存缓存最多样本数(同时受可用内存上限约束)
 
     # ── 训练性能 ────────────────────────────────────────────
     amp_enabled: bool = True                   # CUDA 下使用 mixed precision

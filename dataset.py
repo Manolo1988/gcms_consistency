@@ -2,6 +2,7 @@
 PyTorch Dataset + 数据增强 + 批次/开集/少样本切分。
 """
 import json
+import multiprocessing
 import numpy as np
 import pandas as pd
 import torch
@@ -26,6 +27,8 @@ class GCMSAugmentation:
         self.peak_broaden_prob = float(
             min(max(getattr(cfg, "aug_peak_broaden_prob", 0.1), 0.0), 1.0)
         )
+        self.fast_noise = bool(getattr(cfg, "aug_fast_noise", False))
+        self.fast_mask = bool(getattr(cfg, "aug_fast_mask", False))
         self.rt_warp_strength = cfg.aug_rt_warp_strength
         self.rt_warp_prob = float(
             min(max(getattr(cfg, "aug_rt_warp_prob", 0.2), 0.0), 1.0)
@@ -74,17 +77,32 @@ class GCMSAugmentation:
 
         # 2. 高斯噪声
         if self.noise_std > 0:
-            x += np.random.randn(*x.shape).astype(np.float32) * self.noise_std
+            if self.fast_noise:
+                torch.from_numpy(x).add_(
+                    torch.randn(x.shape, dtype=torch.float32).mul_(self.noise_std)
+                )
+            else:
+                x += np.random.randn(*x.shape).astype(np.float32) * self.noise_std
 
         # 3. 随机 patch mask
         if self.mask_ratio > 0:
-            n_patches = int(H * W * self.mask_ratio / (16 * 16))
-            for _ in range(max(1, n_patches)):
-                rh = np.random.randint(4, 17)
-                rw = np.random.randint(4, 17)
-                y0 = np.random.randint(0, max(1, H - rh))
-                x0 = np.random.randint(0, max(1, W - rw))
-                x[:, y0:y0+rh, x0:x0+rw] = 0.0
+            n_patches = max(1, int(H * W * self.mask_ratio / (16 * 16)))
+            if self.fast_mask:
+                rhs = np.random.randint(4, 17, size=n_patches).tolist()
+                rws = np.random.randint(4, 17, size=n_patches).tolist()
+                y0s = (np.random.rand(n_patches)
+                       * np.maximum(1, H - np.asarray(rhs))).astype(np.int64).tolist()
+                x0s = (np.random.rand(n_patches)
+                       * np.maximum(1, W - np.asarray(rws))).astype(np.int64).tolist()
+                for rh, rw, y0, x0 in zip(rhs, rws, y0s, x0s):
+                    x[:, y0:y0+rh, x0:x0+rw] = 0.0
+            else:
+                for _ in range(n_patches):
+                    rh = np.random.randint(4, 17)
+                    rw = np.random.randint(4, 17)
+                    y0 = np.random.randint(0, max(1, H - rh))
+                    x0 = np.random.randint(0, max(1, W - rw))
+                    x[:, y0:y0+rh, x0:x0+rw] = 0.0
 
         # 4. 随机 RT/m/z 平移
         if self.rt_shift > 0 or self.mz_shift > 0:
@@ -207,6 +225,7 @@ class GCMSDataset(Dataset):
         self.product_col = product_col
         self.aug = augmentation
         self.input_transform = input_transform
+        self._tensor_cache = None
 
         # 标签编码
         self.product_enc = LabelEncoder()
@@ -240,8 +259,13 @@ class GCMSDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.df.iloc[idx]
-        data = np.load(self._resolve_tensor_path(row["tensor_path"]))
-        x = data["tensor"].astype(np.float32)
+        path = self._resolve_tensor_path(row["tensor_path"])
+        cached = self._tensor_cache.get(str(path)) if self._tensor_cache is not None else None
+        if cached is not None:
+            x = cached.copy()
+        else:
+            with np.load(path) as data:
+                x = data["tensor"].astype(np.float32)
 
         if self.input_transform is not None:
             x = self.input_transform(x)
@@ -273,6 +297,76 @@ class GCMSDataset(Dataset):
     def get_label_name_map(self):
         """返回 {label_idx: product_name} 映射。"""
         return {i: c for i, c in enumerate(self.product_enc.classes_)}
+
+
+def _available_memory_bytes():
+    """读取 Linux MemAvailable(字节)；读不到时返回 None。"""
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def attach_shared_tensor_cache(datasets, max_items=4096):
+    """把多个 Dataset 引用的去重张量预读进一块只读大数组。
+
+    仅在 Linux fork 模式下使用：DataLoader worker fork 后共享同一物理内存页，
+    __getitem__ 每次返回 .copy()，不会修改缓存本身，也不会因子进程写入而复制整份缓存。
+    缓存总量不超过 max_items，且最多占当前 MemAvailable 的 50%，内存不足时只缓存一部分。
+    """
+    if multiprocessing.get_start_method() != "fork":
+        print(f"  [Speed] multiprocessing 启动方式为 {multiprocessing.get_start_method()} (非 fork)，"
+              "为避免子进程各自复制缓存导致内存爆掉，跳过张量内存缓存，继续其余加速项")
+        return
+    if not datasets:
+        return
+
+    unique_paths = []
+    seen = set()
+    for ds in datasets:
+        for raw_path in ds.df["tensor_path"].astype(str).tolist():
+            key = str(ds._resolve_tensor_path(raw_path))
+            if key not in seen:
+                seen.add(key)
+                unique_paths.append(key)
+
+    with np.load(unique_paths[0]) as data:
+        first = data["tensor"].astype(np.float32)
+    item_bytes = int(first.nbytes)
+    max_items = max(int(max_items), 0)
+    n_target = min(len(unique_paths), max_items)
+
+    avail = _available_memory_bytes()
+    if avail is not None:
+        n_by_mem = int((avail * 0.5) // max(item_bytes, 1))
+        n_target = min(n_target, n_by_mem)
+
+    if n_target <= 0:
+        if avail is not None:
+            print(f"  [Speed] 可用内存不足或缓存上限为 0，跳过张量内存缓存 "
+                  f"(MemAvailable={avail / 1e9:.1f} GB)")
+        else:
+            print("  [Speed] 缓存上限为 0，跳过张量内存缓存")
+        return
+
+    buf = np.empty((n_target, *first.shape), dtype=np.float32)
+    buf[0] = first
+    for i, path in enumerate(unique_paths[1:n_target], start=1):
+        with np.load(path) as data:
+            buf[i] = data["tensor"]
+    buf.setflags(write=False)
+
+    cache_map = {path: buf[i] for i, path in enumerate(unique_paths[:n_target])}
+    for ds in datasets:
+        ds._tensor_cache = cache_map
+
+    mem_info = f", 当前 MemAvailable={avail / 1e9:.1f} GB" if avail is not None else ""
+    print(f"  [Speed] 张量内存缓存: {n_target}/{len(unique_paths)} 个去重张量, "
+          f"{buf.nbytes / 1e9:.2f} GB (只读共享, worker fork 不重复占内存{mem_info})")
 
 
 # ─────────────────────────────────────────────────────────

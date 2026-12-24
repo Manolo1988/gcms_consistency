@@ -22,6 +22,7 @@ from config import Config, apply_prepared_input_config
 from dataset import (
     GCMSDataset,
     GCMSAugmentation,
+    attach_shared_tensor_cache,
     create_data_split,
     load_data_split,
 )
@@ -1094,6 +1095,14 @@ def train_single_model(cfg: Config):
     print(f"{'='*60}")
     if bool(getattr(cfg, "deterministic", False)):
         print("  Deterministic mode: enabled (AMP/TF32/cuDNN benchmark disabled)")
+    else:
+        print(f"  [Speed] deterministic=False, amp={bool(getattr(cfg, 'amp_enabled', True))}, "
+              f"tf32={bool(getattr(cfg, 'allow_tf32', True))}, "
+              f"benchmark={bool(getattr(cfg, 'cuda_benchmark', True))}, "
+              f"tensor_cache={bool(getattr(cfg, 'dataset_cache_in_memory', False))}, "
+              f"fast_noise={bool(getattr(cfg, 'aug_fast_noise', False))}, "
+              f"fast_mask={bool(getattr(cfg, 'aug_fast_mask', False))}, "
+              f"cpu_count={os.cpu_count()}")
     print(f"  已知产品: {split['known_products']}")
     print(f"  留出产品: {split['holdout_products']}  (Setting B/C)")
     print(f"  留出批次: {split['holdout_batches']}  (Setting A)")
@@ -1157,6 +1166,13 @@ def train_single_model(cfg: Config):
         ds_train_noaug.df[product_col])
     ds_train_noaug.df["batch_label"] = ds_train.batch_enc.transform(
         ds_train_noaug.df["batch_idx"])
+
+    if bool(getattr(cfg, "dataset_cache_in_memory", False)):
+        attach_shared_tensor_cache(
+            [ds_train, ds_val, ds_train_noaug],
+            max_items=int(getattr(cfg, "dataset_cache_max_items", 4096)),
+        )
+
     loader_train_noaug = DataLoader(
         ds_train_noaug,
         batch_size=cfg.batch_size,
