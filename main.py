@@ -768,8 +768,13 @@ def main():
         apply_prepared_input_config(cfg)
 
     if args.command == "train" and cfg.evaluation_protocol == "light_cnn_v1":
-        from light_cnn_protocol import validate_inputs
-        _, _, audit = validate_inputs(cfg.prepared_dir)
+        from light_cnn_protocol import validate_derived_inputs, validate_inputs
+        split_path = Path(cfg.prepared_dir) / "split.json"
+        prepared_split = json.loads(split_path.read_text(encoding="utf-8")) if split_path.is_file() else {}
+        if prepared_split.get("derived_from"):
+            _, _, audit = validate_derived_inputs(cfg.prepared_dir)
+        else:
+            _, _, audit = validate_inputs(cfg.prepared_dir)
         cfg._frozen_input_audit = audit
         print(f"  [Input] 冻结清单、划分和全部张量头已核对: {audit['counts']}")
 

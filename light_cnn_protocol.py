@@ -52,7 +52,8 @@ def tensor_path(prepared, value):
     prepared = Path(prepared).resolve()
     relative = Path(str(value).replace("\\", "/"))
     candidate = (prepared / relative).resolve()
-    if not candidate.is_relative_to(prepared / "tensors"):
+    tensor_root = (prepared / "tensors").resolve()
+    if not candidate.is_relative_to(tensor_root):
         raise ValueError(f"Tensor path leaves the selected representation: {value}")
     return candidate
 
@@ -144,6 +145,132 @@ def validate_inputs(prepared, inspect_headers=True):
              "manifest_fingerprint": manifest_hash, "split_fingerprint": split_hash,
              "counts": ROLE_COUNTS, "batches": batches, "shape": SHAPE,
              "tensor_files_checked": len(paths), "all_tensor_headers_checked": inspect_headers}
+    return frame, split, audit
+
+
+def validate_derived_inputs(prepared, inspect_headers=True):
+    """Validate a frozen subset derived from the 7-class manifest (e.g. six-class).
+
+    Unlike validate_inputs, class hashes/counts are not hardcoded to the 7-class
+    manifest; instead every fingerprint, partition, isolation rule and tensor
+    header is checked against the derived directory's own contents. Tensors may
+    be shared through a `tensors` symlink pointing at the source pool.
+    """
+    import zipfile
+    prepared = Path(prepared).resolve()
+    frame = pd.read_csv(prepared / "metadata.csv")
+    filtered = load_filtered_metadata(prepared / "metadata.csv")
+    if len(frame) != len(filtered) or frame.empty:
+        raise ValueError("Derived metadata has unexpected blank/special rows or is empty")
+    if not frame["tensor_ready"].eq(True).all() or frame["sample_id"].duplicated().any():
+        raise ValueError("Unready tensors or duplicate sample IDs")
+    if "metadata_index" not in frame or frame["metadata_index"].astype(int).tolist() != list(range(len(frame))):
+        raise ValueError("metadata_index must be contiguous 0..N-1")
+
+    split = json.loads((prepared / "split.json").read_text(encoding="utf-8"))
+    grid = json.loads((prepared / "grid_info.json").read_text(encoding="utf-8"))
+    if not split.get("derived_from"):
+        raise ValueError("Not a derived frozen split (missing derived_from)")
+
+    columns = ["record_id", "source_relpath", "product_fine", "batch_name", "group_id",
+               "label_source", "split_role", "raw_relpath", "raw_size_bytes"]
+    canonical = frame[columns].fillna("").copy()
+    canonical["raw_size_bytes"] = canonical["raw_size_bytes"].map(int)
+    manifest_hash = hash_json(canonical.astype(str).to_dict("records"))
+    if manifest_hash != split.get("manifest_fingerprint"):
+        raise ValueError("Derived manifest fingerprint mismatch")
+
+    actual_partitions = {}
+    counts = {}
+    seen = []
+    for key, role in (("train_idx", "train"), ("val_idx", "val"),
+                      ("test_batch_idx", "test_batch"), ("test_unknown_idx", "test_unknown")):
+        indices = split.get(key, [])
+        if not indices or any(type(i) is not int or not 0 <= i < len(frame) for i in indices):
+            raise ValueError(f"Empty or invalid indices in {key}")
+        if len(indices) != len(set(indices)):
+            raise ValueError(f"Duplicate indices in {key}")
+        seen.extend(indices)
+        actual_partitions[key] = frame.iloc[indices]["record_id"].astype(str).tolist()
+        if actual_partitions[key] != split.get("partition_record_ids", {}).get(key):
+            raise ValueError(f"Record identity/order mismatch: {key}")
+        if not frame.iloc[indices]["split_role"].eq(role).all():
+            raise ValueError(f"Metadata role mismatch: {key}")
+        counts[key] = len(indices)
+    if sorted(seen) != list(range(len(frame))):
+        raise ValueError("Split overlap, duplicates, or missing samples")
+
+    split_hash = hash_json({"protocol": split["protocol"], "manifest_fingerprint": manifest_hash,
+                            "partitions": actual_partitions})
+    if split_hash != split.get("split_fingerprint"):
+        raise ValueError("Derived split fingerprint mismatch")
+
+    known_products = [str(p) for p in split.get("known_products", [])]
+    holdout_products = sorted(str(p) for p in split.get("holdout_products", []))
+    if len(known_products) < 2 or set(known_products) & set(holdout_products):
+        raise ValueError("Invalid known/holdout product declaration")
+    known_groups = []
+    batches = {}
+    for key in ("train_idx", "val_idx", "test_batch_idx"):
+        rows = frame.iloc[split[key]]
+        if sorted(rows["product_fine"].unique()) != sorted(known_products):
+            raise ValueError(f"Known products differ from declaration in {key}")
+        known_groups.append(set(rows["group_id"].astype(str)))
+        batches[key] = sorted(rows["batch_name"].astype(str).unique())
+    unknown_rows = frame.iloc[split["test_unknown_idx"]]
+    if sorted(unknown_rows["product_fine"].unique()) != holdout_products:
+        raise ValueError("Unknown pool products differ from holdout_products")
+    if any(a & b for i, a in enumerate(known_groups) for b in known_groups[i + 1:]):
+        raise ValueError("Lot group leakage across train/val/test")
+    if batches["val_idx"] != sorted(split.get("model_select_holdout_batches", [])) or \
+            batches["test_batch_idx"] != sorted(split.get("holdout_batches", [])):
+        raise ValueError("Validation/test batches differ from frozen policy")
+
+    cfg = Config(prepared_dir=str(prepared))
+    info = apply_prepared_input_config(cfg)
+    if (info is None or grid.get("source_manifest_fingerprint") != manifest_hash
+            or not grid.get("preprocessing_frozen") or grid.get("runtime_input_pca_allowed") is not False):
+        raise ValueError("Derived input representation metadata is inconsistent")
+    expected_shape = (int(cfg.in_channels), int(cfg.rt_bins), int(cfg.mz_bins))
+
+    tensor_root = (prepared / "tensors").resolve()
+    paths = [tensor_path(prepared, value) for value in frame["tensor_path"]]
+    if len(set(paths)) != len(frame):
+        raise ValueError("Multiple samples reuse a tensor file")
+    for path in paths:
+        if not path.is_file() or path.stat().st_size == 0:
+            raise FileNotFoundError(f"Missing/empty prepared tensor: {path}")
+        if inspect_headers:
+            with zipfile.ZipFile(path) as archive, archive.open("tensor.npy") as handle:
+                version = np.lib.format.read_magic(handle)
+                if version == (1, 0):
+                    shape, _, dtype = np.lib.format.read_array_header_1_0(handle)
+                elif version == (2, 0):
+                    shape, _, dtype = np.lib.format.read_array_header_2_0(handle)
+                else:
+                    raise ValueError(f"Unsupported tensor header {version}: {path}")
+            if tuple(shape) != expected_shape or dtype != np.dtype("float32"):
+                raise ValueError(f"Unexpected tensor shape/dtype: {path}: {shape}, {dtype}")
+
+    reserved_summary = split.get("reserved_samples") or {}
+    reserved_csv = reserved_summary.get("csv")
+    reserved_checked = 0
+    if reserved_csv:
+        reserved_frame = pd.read_csv(prepared / reserved_csv)
+        if set(reserved_frame["record_id"]) & set(frame["record_id"]):
+            raise ValueError("Reserved products overlap active metadata rows")
+        for value in reserved_frame["tensor_path"]:
+            candidate = tensor_path(prepared, value)
+            if not candidate.is_relative_to(tensor_root) or not candidate.is_file() or candidate.stat().st_size == 0:
+                raise FileNotFoundError(f"Missing reserved tensor: {candidate}")
+            reserved_checked += 1
+
+    audit = {"protocol": split["protocol"], "status": "pass", "prepared_dir": str(prepared),
+             "manifest_fingerprint": manifest_hash, "split_fingerprint": split_hash,
+             "counts": counts, "known_products": known_products, "batches": batches,
+             "shape": expected_shape, "tensor_files_checked": len(paths),
+             "reserved_tensors_checked": reserved_checked,
+             "all_tensor_headers_checked": inspect_headers}
     return frame, split, audit
 
 

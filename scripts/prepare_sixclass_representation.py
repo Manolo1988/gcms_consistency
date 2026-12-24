@@ -2,7 +2,10 @@
 """Build a six-class representation directory from the frozen 7-class prepared data.
 
 Rules (six-class protocol):
-  * Drop every row whose product is in --remove (default RJD) from metadata.csv.
+  * Drop every row whose product is in --remove (default RJD) from metadata.csv,
+    so active training/evaluation labels are strictly six known classes (+ HMD/XCJ).
+  * Keep the removed RJD rows in reserved_samples.csv (with original split_role and
+    tensor_path) and keep all RJD tensors untouched in the shared tensor pool.
   * Keep the existing batch split (train / val / test_batch / test_unknown) unchanged
     for all remaining rows; only remap row positions.
   * Recompute manifest/split fingerprints and point grid_info at the new manifest.
@@ -112,8 +115,25 @@ def main():
         "manifest_fingerprint": new_manifest,
         "partitions": new_split["partition_record_ids"],
     })
+    reserved = metadata.loc[drop_mask].copy().reset_index(drop=True)
+    reserved["original_split_role"] = reserved["split_role"].astype(str)
+    reserved["reserved_role"] = reserved["original_split_role"].map({
+        "train": "aux_train_unknown", "val": "heldout_val", "test_batch": "heldout_test",
+    }).fillna("reserved_other")
+    by_role = {k: int(v) for k, v in reserved["original_split_role"].value_counts().sort_index().items()}
+    try:
+        source_rel = source.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        source_rel = source.as_posix()
+    new_split["reserved_products"] = list(remove)
+    new_split["reserved_samples"] = {
+        "csv": "reserved_samples.csv",
+        "total": int(len(reserved)),
+        "by_original_split_role": by_role,
+        "note": "RJD 不进入六类 train/val/test；张量保留在共享 tensors 池，tensor_path 在本目录下同样可读",
+    }
     new_split["derived_from"] = {
-        "source_prepared_dir": str(source.relative_to(PROJECT_ROOT)).replace("\\", "/"),
+        "source_prepared_dir": source_rel,
         "source_protocol": split["protocol"],
         "source_manifest_fingerprint": split["manifest_fingerprint"],
         "source_split_fingerprint": split["split_fingerprint"],
@@ -127,6 +147,7 @@ def main():
 
     output.mkdir(parents=True, exist_ok=True)
     new_metadata.to_csv(output / "metadata.csv", index=False, encoding="utf-8-sig")
+    reserved.to_csv(output / "reserved_samples.csv", index=False, encoding="utf-8-sig")
     (output / "split.json").write_text(
         json.dumps(new_split, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (output / "grid_info.json").write_text(
@@ -154,14 +175,41 @@ def main():
     assert all_idx == list(range(len(new_metadata))), "partitions must cover all rows"
     for key in PARTITION_KEYS:
         assert set(roles[key]["products"]).isdisjoint(set(remove)), key
-    assert len(roles["train_idx"]["products"]) == 6
+    assert len(roles["train_idx"]["products"]) == len(new_split["known_products"])
     assert len(roles["test_unknown_idx"]["products"]) == 2
-    assert roles["val_idx"]["batches"] == ["20240312", "20250815"]
-    assert roles["test_batch_idx"]["batches"] == ["20240308", "20250905", "20250912", "20250920", "20260313"]
-    assert len(roles["train_idx"]["batches"]) == 24
+    assert roles["val_idx"]["batches"] == sorted(split.get("model_select_holdout_batches", ["20240312", "20250815"]))
+    assert roles["test_batch_idx"]["batches"] == sorted(split.get("holdout_batches", ["20240308", "20250905", "20250912", "20250920", "20260313"]))
+    expected_train_batches = split.get("model_train_batches")
+    if expected_train_batches is not None:
+        assert roles["train_idx"]["batches"] == sorted(expected_train_batches)
+    # Reserved rows and their tensors must stay intact (active rows untouched).
+    assert len(reserved) == int(drop_mask.sum())
+    assert set(reserved["record_id"]).isdisjoint(set(new_metadata["record_id"]))
+    for rel_tensor in reserved["tensor_path"]:
+        if not (source / str(rel_tensor)).is_file():
+            raise FileNotFoundError(f"Reserved tensor missing in source pool: {source / str(rel_tensor)}")
+
+    readme = f"""# 六类固定划分（排除 {', '.join(remove)}，样本与 Tensors 保留）
+
+- 标签来源与批次划分规则与主方案 7 类清单完全一致：验证批次 {roles['val_idx']['batches']}，测试批次 {roles['test_batch_idx']['batches']}。
+- 已知类（6 类）：{', '.join(new_split['known_products'])}；未知留出仍为 HMD + XCJ（{roles['test_unknown_idx']['n']} 条）。
+- 各集合行数：训练 {roles['train_idx']['n']}、验证 {roles['val_idx']['n']}、已知测试 {roles['test_batch_idx']['n']}、未知留出 {roles['test_unknown_idx']['n']}（合计 {len(new_metadata)} 行）。
+- {', '.join(remove)} 从本目录 metadata.csv 移除，避免六类训练、原型库与评估标签空间混入第 7 类。
+- {', '.join(remove)} 全部 {len(reserved)} 条记录保存在 `reserved_samples.csv`（含原始集合归属 original_split_role、reserved_role 和 tensor_path），张量仍完整保留在共享 tensors 池中（符号链接指向源目录）。
+- 其中来自训练批次的 {by_role.get('train', 0)} 条 {', '.join(remove)} 对应 `reserved_role = aux_train_unknown`，后续若要作为“训练期未知产品”可直接按此表加载。
+
+训练（沿用主方案 light_cnn_v1_2loss 参数与 light_cnn_v1 评估协议）：
+```
+.venv/bin/python main.py train --experiment_preset light_cnn_v1_2loss \\
+  --prepared_dir {output.relative_to(PROJECT_ROOT).as_posix() if output.is_relative_to(PROJECT_ROOT) else output.as_posix()} \\
+  --seed 42 --output_dir <实验目录>/output
+```
+"""
+    (output / "README.md").write_text(readme, encoding="utf-8")
 
     print(f"output: {output}")
     print(f"rows: {len(metadata)} -> {len(new_metadata)} (removed {int(drop_mask.sum())} {remove})")
+    print(f"reserved {remove}: {by_role} -> {output / 'reserved_samples.csv'}")
     print(f"known_products: {new_split['known_products']}")
     print(f"manifest_fingerprint: {new_manifest}")
     print(f"split_fingerprint: {new_split['split_fingerprint']}")
