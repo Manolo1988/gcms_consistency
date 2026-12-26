@@ -12,6 +12,9 @@ from sklearn.preprocessing import LabelEncoder
 from pathlib import Path
 
 
+_SPEC_PAIR_WORKER_BLAS_LIMITER = None
+
+
 class GCMSAugmentation:
     """RT × m/z 二维张量数据增强 (含 GC-MS 专用变换)。"""
 
@@ -74,32 +77,22 @@ class GCMSAugmentation:
 
     def __call__(self, x: np.ndarray, return_background=False):
         """x: (C, H, W) float32；配对时同时跟踪无噪声背景。"""
-        x = x.copy()
-        C, H, W = x.shape
-        background = None
-        if return_background:
-            # 冻结双通道由非负网格单调变换得到，零信号为各通道最小值。
-            # 只保留 CxHx1 背景，跟踪强度/RT 变化，不复制整张谱图。
-            background = np.broadcast_to(
-                x.min(axis=(1, 2))[:, None, None], (C, H, 1)
-            ).copy()
+        params = self._sample_params(*x.shape)
+        return self._apply_params(x, params, return_background=return_background)
 
+    def _sample_params(self, C, H, W):
+        """按 __call__ 原有顺序一次性抽取全部随机参数（不执行张量计算）。"""
+        p = {}
         # 1. 随机强度缩放
-        scale = np.random.uniform(self.intensity_lo, self.intensity_hi)
-        x *= scale
-        if background is not None:
-            background *= scale
-
-        # 2. 高斯噪声
+        p["scale"] = np.random.uniform(self.intensity_lo, self.intensity_hi)
+        # 2. 高斯噪声（已乘 noise_std）
         if self.noise_std > 0:
             if self.fast_noise:
-                torch.from_numpy(x).add_(
-                    torch.randn(x.shape, dtype=torch.float32).mul_(self.noise_std)
-                )
+                p["noise_th"] = torch.randn((C, H, W), dtype=torch.float32).mul_(self.noise_std)
             else:
-                x += np.random.randn(*x.shape).astype(np.float32) * self.noise_std
-
+                p["noise_np"] = np.random.randn(C, H, W).astype(np.float32) * self.noise_std
         # 3. 随机 patch mask
+        p["patches"] = None
         if self.mask_ratio > 0:
             n_patches = max(1, int(H * W * self.mask_ratio / (16 * 16)))
             if self.fast_mask:
@@ -109,76 +102,122 @@ class GCMSAugmentation:
                        * np.maximum(1, H - np.asarray(rhs))).astype(np.int64).tolist()
                 x0s = (np.random.rand(n_patches)
                        * np.maximum(1, W - np.asarray(rws))).astype(np.int64).tolist()
-                for rh, rw, y0, x0 in zip(rhs, rws, y0s, x0s):
-                    x[:, y0:y0+rh, x0:x0+rw] = 0.0
+                p["patches"] = list(zip(rhs, rws, y0s, x0s))
             else:
+                patches = []
                 for _ in range(n_patches):
                     rh = np.random.randint(4, 17)
                     rw = np.random.randint(4, 17)
                     y0 = np.random.randint(0, max(1, H - rh))
                     x0 = np.random.randint(0, max(1, W - rw))
-                    x[:, y0:y0+rh, x0:x0+rw] = 0.0
-
+                    patches.append((rh, rw, y0, x0))
+                p["patches"] = patches
         # 4. 随机 RT/m/z 平移
+        p["shift"] = None
         if self.rt_shift > 0 or self.mz_shift > 0:
             dy = np.random.randint(-self.rt_shift, self.rt_shift + 1)
             dx = np.random.randint(-self.mz_shift, self.mz_shift + 1)
-            x = np.roll(x, dy, axis=1)
-            x = np.roll(x, dx, axis=2)
-            if background is not None:
-                background = np.roll(background, dy, axis=1)
-
+            p["shift"] = (dy, dx)
         # 5. 基线漂移 (低频正弦叠加, 模拟色谱基线漂移)
+        p["baseline"] = None
         if self.baseline_amp > 0 and np.random.rand() < 0.5:
             n_freq = np.random.randint(1, self.baseline_freq + 1)
             t = np.linspace(0, 2 * np.pi * n_freq, H, dtype=np.float32)
             phase = np.random.uniform(0, 2 * np.pi)
             amp = np.random.uniform(0, self.baseline_amp)
-            baseline = amp * np.sin(t + phase)  # (H,)
+            p["baseline"] = amp * np.sin(t + phase)
+        # 6. 峰展宽/收窄
+        p["sigma"] = None
+        if self.peak_broaden_sigma > 0 and np.random.rand() < self.peak_broaden_prob:
+            p["sigma"] = np.random.uniform(0.5, self.peak_broaden_sigma)
+        # 7. RT 非线性扭曲
+        p["idx_map"] = None
+        if self.rt_warp_strength > 0 and np.random.rand() < self.rt_warp_prob:
+            n_ctrl = np.random.randint(3, 6)
+            ctrl_x = np.linspace(0, 1, n_ctrl)
+            ctrl_y = ctrl_x + np.random.randn(n_ctrl).astype(np.float32) \
+                     * self.rt_warp_strength
+            ctrl_y = np.sort(ctrl_y)
+            ctrl_y = (ctrl_y - ctrl_y[0]) / (ctrl_y[-1] - ctrl_y[0] + 1e-8)
+            warp_map = np.interp(np.linspace(0, 1, H), ctrl_x, ctrl_y)
+            p["idx_map"] = np.clip(warp_map * (H - 1), 0, H - 1).astype(np.int64)
+        # 8. m/z 通道随机丢弃
+        p["drop_idx"] = None
+        if self.mz_channel_drop > 0 and np.random.rand() < 0.3:
+            n_drop = max(1, int(W * self.mz_channel_drop))
+            p["drop_idx"] = np.random.choice(W, n_drop, replace=False)
+        # 9. TIC 归一化抖动
+        p["jitter"] = None
+        if self.tic_jitter > 0 and np.random.rand() < 0.5:
+            p["jitter"] = 1.0 + np.random.uniform(-self.tic_jitter, self.tic_jitter)
+        return p
+
+    def _apply_params(self, x_in, params, return_background=False):
+        """按给定随机参数做确定性变换，不调用任何随机数接口。"""
+        x = x_in.copy()
+        C, H, _ = x.shape
+        background = None
+        if return_background:
+            background = np.broadcast_to(
+                x.min(axis=(1, 2))[:, None, None], (C, H, 1)
+            ).copy()
+
+        # 1. 随机强度缩放
+        x *= params["scale"]
+        if background is not None:
+            background *= params["scale"]
+
+        # 2. 高斯噪声
+        if "noise_th" in params:
+            torch.from_numpy(x).add_(params["noise_th"])
+        elif "noise_np" in params:
+            x += params["noise_np"]
+
+        # 3. 随机 patch mask
+        if params["patches"] is not None:
+            for rh, rw, y0, x0 in params["patches"]:
+                x[:, y0:y0+rh, x0:x0+rw] = 0.0
+
+        # 4. 随机 RT/m/z 平移
+        if params["shift"] is not None:
+            dy, dx = params["shift"]
+            x = np.roll(x, dy, axis=1)
+            x = np.roll(x, dx, axis=2)
+            if background is not None:
+                background = np.roll(background, dy, axis=1)
+
+        # 5. 基线漂移
+        if params["baseline"] is not None:
+            baseline = params["baseline"]
             x += baseline[np.newaxis, :, np.newaxis]
             if background is not None:
                 background += baseline[np.newaxis, :, np.newaxis]
 
-        # 6. 峰展宽/收窄 (沿 RT 轴高斯卷积, 模拟色谱柱效率变化)
-        if self.peak_broaden_sigma > 0 and np.random.rand() < self.peak_broaden_prob:
+        # 6. 峰展宽/收窄
+        if params["sigma"] is not None:
             from scipy.ndimage import gaussian_filter1d
-            sigma = np.random.uniform(0.5, self.peak_broaden_sigma)
+            sigma = params["sigma"]
             for c in range(C):
                 x[c] = gaussian_filter1d(x[c], sigma=sigma, axis=0)
                 if background is not None:
                     background[c] = gaussian_filter1d(background[c], sigma=sigma, axis=0)
 
-        # 7. RT 非线性扭曲 (保留时间漂移的真实模拟)
-        if self.rt_warp_strength > 0 and np.random.rand() < self.rt_warp_prob:
-            # 生成随机控制点构造单调映射
-            n_ctrl = np.random.randint(3, 6)
-            ctrl_x = np.linspace(0, 1, n_ctrl)
-            ctrl_y = ctrl_x + np.random.randn(n_ctrl).astype(np.float32) \
-                     * self.rt_warp_strength
-            ctrl_y = np.sort(ctrl_y)  # 保持单调
-            ctrl_y = (ctrl_y - ctrl_y[0]) / (ctrl_y[-1] - ctrl_y[0] + 1e-8)
-            # 插值到完整 RT 轴
-            warp_map = np.interp(
-                np.linspace(0, 1, H), ctrl_x, ctrl_y
-            )
-            idx_map = np.clip(warp_map * (H - 1), 0, H - 1).astype(np.int64)
+        # 7. RT 非线性扭曲
+        if params["idx_map"] is not None:
+            idx_map = params["idx_map"]
             x = x[:, idx_map, :]
             if background is not None:
                 background = background[:, idx_map, :]
 
-        # 8. m/z 通道随机丢弃 (模拟检测器噪声/离子抑制)
-        if self.mz_channel_drop > 0 and np.random.rand() < 0.3:
-            n_drop = max(1, int(W * self.mz_channel_drop))
-            drop_idx = np.random.choice(W, n_drop, replace=False)
-            x[:, :, drop_idx] = 0.0
+        # 8. m/z 通道随机丢弃
+        if params["drop_idx"] is not None:
+            x[:, :, params["drop_idx"]] = 0.0
 
-        # 9. TIC 归一化抖动 (模拟进样量波动)
-        if self.tic_jitter > 0 and np.random.rand() < 0.5:
-            jitter = 1.0 + np.random.uniform(-self.tic_jitter,
-                                              self.tic_jitter)
-            x *= jitter
+        # 9. TIC 归一化抖动
+        if params["jitter"] is not None:
+            x *= params["jitter"]
             if background is not None:
-                background *= jitter
+                background *= params["jitter"]
 
         if return_background:
             return x, background
@@ -222,15 +261,23 @@ class GCMSAugmentation:
             raise ValueError("spec_pair 训练残差范数中位数必须为正有限数")
 
     def paired_spec(self, x):
-        """生成共享全部增强随机参数的 (self(x), self(x + P)) 两路，P 为训练残差主成分随机组合。
+        """生成共享全部增强随机参数的 (aug(x), aug(x + P)) 两路，P 为训练残差主成分随机组合。
 
-        保存/恢复 NumPy 与 Torch CPU 随机状态，使两路使用完全相同的强度缩放、噪声、遮挡、
-        RT/mz 平移、基线、展宽、扭曲、丢通道与 TIC 抖动。固定参数时基础增强为仿射变换，
-        因此两路严格只差 L(P)：残差随样本一起平移/扭曲，且不会填进已遮挡或丢弃的位置。
-        两次增强消耗的随机序列完全相同，结束后 RNG 状态等同于只调用了一次 self(x)。
+        两路共用同一次抽取的增强随机参数，因此噪声、遮挡、平移、扭曲、丢通道与缩放完全同步；
+        固定参数时基础增强为仿射变换，两路严格只差 L(P)：残差随样本一起平移/扭曲，且不会
+        填进已遮挡或丢弃的位置。随机参数只抽一次，消耗与单路增强相同。
         """
         if not self.spec_pair_enabled or self.spec_pair_basis is None:
             raise RuntimeError("非RT谱形配对未就绪：须先调用 set_spec_pair_basis")
+        # PyTorch DataLoader 在 worker 里只把 torch 设为单线程，np.tensordot 调用的 OpenBLAS
+        # 仍会用多线程并在 worker 内自旋（实测单 worker 烧 3.8~6.9 核，8 个 worker 打爆 16 核
+        # cgroup 配额导致每 100ms 全容器冻结）。在 worker 进程内把 BLAS 常驻限为单线程。
+        global _SPEC_PAIR_WORKER_BLAS_LIMITER
+        if (_SPEC_PAIR_WORKER_BLAS_LIMITER is None
+                and multiprocessing.current_process().name != "MainProcess"):
+            from threadpoolctl import threadpool_limits
+            _SPEC_PAIR_WORKER_BLAS_LIMITER = threadpool_limits(limits=1, user_api="blas")
+
         z = np.random.randn(self.spec_pair_basis.shape[0]).astype(np.float32)
         direction = np.tensordot(z, self.spec_pair_basis, axes=(0, 0)).astype(np.float32)
         dnorm = float(np.linalg.norm(direction))
@@ -242,12 +289,9 @@ class GCMSAugmentation:
         rho = ratio * self.spec_pair_resid_norm
         pert_input = (x + rho * direction).astype(np.float32)
 
-        rng_np = np.random.get_state()
-        rng_th = torch.get_rng_state()
-        base = self(x)
-        np.random.set_state(rng_np)
-        torch.set_rng_state(rng_th)
-        perturbed = self(pert_input)
+        params = self._sample_params(*x.shape)
+        base = self._apply_params(x, params)
+        perturbed = self._apply_params(pert_input, params)
         return base, perturbed, ratio
 
 
