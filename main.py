@@ -395,6 +395,16 @@ def main():
                         help="配对 RT 平移最大绝对幅度，单位秒，启用成对训练时必须大于0")
     parser.add_argument("--lambda_rt_consistency", type=float, default=None,
                         help="两路归一化 z 的平方距离约束权重，0表示仅成对增强")
+    parser.add_argument("--spec_pair_enabled", action="store_true", default=None,
+                        help="启用非RT谱形配对训练（仅用训练集批次残差主成分随机组合合成漂移，权重为0也生成两路）")
+    parser.add_argument("--lambda_spec_consistency", type=float, default=None,
+                        help="非RT谱形两路归一化 z 的平方距离约束权重，0表示仅成对漂移增强")
+    parser.add_argument("--spec_pair_num_pcs", type=int, default=None,
+                        help="非RT谱形配对使用的训练批次残差主成分个数K（仅拟合训练集 train_idx）")
+    parser.add_argument("--spec_pair_norm_min", type=float, default=None,
+                        help="非RT合成扰动范数下限系数（乘训练批次残差范数中位数）")
+    parser.add_argument("--spec_pair_norm_max", type=float, default=None,
+                        help="非RT合成扰动范数上限系数")
     parser.add_argument("--skip_disabled_loss_heads", action="store_true",
                         help="权重为0的辅助损失头不参与模型前向计算")
     parser.add_argument("--supcon_temperature", type=float, default=None,
@@ -634,6 +644,8 @@ def main():
         "lambda_supcon", "lambda_adv", "lambda_proto", "lambda_recon", "lambda_cls",
         "lambda_hard_pair", "hard_pair_margin", "proto_margin",
         "rt_pair_enabled", "rt_pair_shift_seconds", "lambda_rt_consistency",
+        "spec_pair_enabled", "lambda_spec_consistency", "spec_pair_num_pcs",
+        "spec_pair_norm_min", "spec_pair_norm_max",
         "supcon_temperature", "feature_dim", "proj_dim",
         "accept_percentile", "reject_threshold_factor",
         "open_score_base_weight", "open_score_margin_weight",
@@ -665,6 +677,16 @@ def main():
         parser.error("启用 --rt_pair_enabled 时必须显式指定正数 --rt_pair_shift_seconds")
     if cfg.lambda_rt_consistency > 0 and not cfg.rt_pair_enabled:
         parser.error("--lambda_rt_consistency 大于0时必须启用 --rt_pair_enabled")
+    if cfg.spec_pair_enabled and cfg.rt_pair_enabled:
+        parser.error("--spec_pair_enabled 与 --rt_pair_enabled 不能同时开启")
+    if not (0.0 <= cfg.lambda_spec_consistency < float("inf")):
+        parser.error("--lambda_spec_consistency 必须为有限非负数")
+    if cfg.lambda_spec_consistency > 0 and not cfg.spec_pair_enabled:
+        parser.error("--lambda_spec_consistency 大于0时必须启用 --spec_pair_enabled")
+    if int(cfg.spec_pair_num_pcs) < 1:
+        parser.error("--spec_pair_num_pcs 必须为 >=1 的整数")
+    if not (0.0 <= cfg.spec_pair_norm_min <= cfg.spec_pair_norm_max < float("inf")):
+        parser.error("--spec_pair_norm_min/--spec_pair_norm_max 须满足 0 <= min <= max")
     if args.eval_interval is not None:
         cfg.eval_interval = int(args.eval_interval)
         cfg.eval_interval_search = int(args.eval_interval)

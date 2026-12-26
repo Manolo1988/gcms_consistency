@@ -3,6 +3,7 @@ PyTorch Dataset + 数据增强 + 批次/开集/少样本切分。
 """
 import json
 import multiprocessing
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
 import torch
@@ -56,6 +57,20 @@ class GCMSAugmentation:
             self.rt_pair_max_points = int(np.floor(max_seconds / self.rt_pair_step_seconds))
             if self.rt_pair_max_points < 1:
                 raise ValueError("RT 配对平移幅度小于一个 RT 网格间隔")
+
+        self.spec_pair_enabled = bool(getattr(cfg, "spec_pair_enabled", False))
+        if self.spec_pair_enabled and self.rt_pair_enabled:
+            raise ValueError("spec_pair_enabled 与 rt_pair_enabled 不能同时开启")
+        self.spec_pair_norm_min = float(getattr(cfg, "spec_pair_norm_min", 0.6))
+        self.spec_pair_norm_max = float(getattr(cfg, "spec_pair_norm_max", 1.8))
+        if self.spec_pair_enabled:
+            if (cfg.in_channels != 2 or getattr(cfg, "input_raw_pca_enabled", False)
+                    or getattr(cfg, "input_pca_precomputed", False)):
+                raise ValueError("非RT谱形配对仅支持未做 PCA 的双通道输入")
+            if (not (0.0 <= self.spec_pair_norm_min <= self.spec_pair_norm_max < float("inf"))):
+                raise ValueError("spec_pair 范数系数须满足 0 <= min <= max")
+        self.spec_pair_basis = None
+        self.spec_pair_resid_norm = 0.0
 
     def __call__(self, x: np.ndarray, return_background=False):
         """x: (C, H, W) float32；配对时同时跟踪无噪声背景。"""
@@ -195,6 +210,46 @@ class GCMSAugmentation:
         shifted = self._shift_rt(base, points, background)
         return base, shifted, float(points * self.rt_pair_step_seconds)
 
+    def set_spec_pair_basis(self, basis, resid_norm_median):
+        """挂载训练集批次残差正交基（只读，便于 DataLoader 多进程写时复制共享内存）。"""
+        basis = np.ascontiguousarray(basis, dtype=np.float32)
+        if basis.ndim != 4 or basis.shape[0] < 1:
+            raise ValueError("spec_pair 基向量须为 (K, C, H, W) 非空四维数组")
+        basis.flags.writeable = False
+        self.spec_pair_basis = basis
+        self.spec_pair_resid_norm = float(resid_norm_median)
+        if not np.isfinite(self.spec_pair_resid_norm) or self.spec_pair_resid_norm <= 0:
+            raise ValueError("spec_pair 训练残差范数中位数必须为正有限数")
+
+    def paired_spec(self, x):
+        """生成共享全部增强随机参数的 (self(x), self(x + P)) 两路，P 为训练残差主成分随机组合。
+
+        保存/恢复 NumPy 与 Torch CPU 随机状态，使两路使用完全相同的强度缩放、噪声、遮挡、
+        RT/mz 平移、基线、展宽、扭曲、丢通道与 TIC 抖动。固定参数时基础增强为仿射变换，
+        因此两路严格只差 L(P)：残差随样本一起平移/扭曲，且不会填进已遮挡或丢弃的位置。
+        两次增强消耗的随机序列完全相同，结束后 RNG 状态等同于只调用了一次 self(x)。
+        """
+        if not self.spec_pair_enabled or self.spec_pair_basis is None:
+            raise RuntimeError("非RT谱形配对未就绪：须先调用 set_spec_pair_basis")
+        z = np.random.randn(self.spec_pair_basis.shape[0]).astype(np.float32)
+        direction = np.tensordot(z, self.spec_pair_basis, axes=(0, 0)).astype(np.float32)
+        dnorm = float(np.linalg.norm(direction))
+        ratio = float(np.random.uniform(self.spec_pair_norm_min, self.spec_pair_norm_max))
+        if dnorm < 1e-12:
+            base = self(x)
+            return base, base.copy(), 0.0
+        direction /= dnorm
+        rho = ratio * self.spec_pair_resid_norm
+        pert_input = (x + rho * direction).astype(np.float32)
+
+        rng_np = np.random.get_state()
+        rng_th = torch.get_rng_state()
+        base = self(x)
+        np.random.set_state(rng_np)
+        torch.set_rng_state(rng_th)
+        perturbed = self(pert_input)
+        return base, perturbed, ratio
+
 
 class GCMSDataset(Dataset):
     """
@@ -271,8 +326,12 @@ class GCMSDataset(Dataset):
             x = self.input_transform(x)
 
         paired = None
+        spec_paired = None
+        spec_ratio = 0.0
         if self.aug is not None:
-            if getattr(self.aug, "rt_pair_enabled", False):
+            if getattr(self.aug, "spec_pair_enabled", False):
+                x, spec_paired, spec_ratio = self.aug.paired_spec(x)
+            elif getattr(self.aug, "rt_pair_enabled", False):
                 x, paired, shift_seconds = self.aug.paired(x)
             else:
                 x = self.aug(x)
@@ -286,6 +345,9 @@ class GCMSDataset(Dataset):
         if paired is not None:
             sample["input_rt_pair"] = torch.from_numpy(paired)
             sample["rt_pair_shift_seconds"] = torch.tensor(shift_seconds, dtype=torch.float32)
+        if spec_paired is not None:
+            sample["input_spec_pair"] = torch.from_numpy(spec_paired)
+            sample["spec_pair_norm_ratio"] = torch.tensor(spec_ratio, dtype=torch.float32)
         return sample
 
     def get_product_names(self):
@@ -297,6 +359,152 @@ class GCMSDataset(Dataset):
     def get_label_name_map(self):
         """返回 {label_idx: product_name} 映射。"""
         return {i: c for i, c in enumerate(self.product_enc.classes_)}
+
+
+def _uniform_shift_rt(arr, lag_bins):
+    """沿 RT 轴（axis=1，输入形状 C,H,W）线性插值平移，正 lag 表示向右（更晚 RT）移动；边缘截断不循环。"""
+    H = arr.shape[1]
+    t_src = np.arange(H, dtype=np.float64) - float(lag_bins)
+    i0 = np.floor(t_src).astype(np.int64)
+    w = (t_src - i0).astype(np.float32)
+    i0c = np.clip(i0, 0, H - 2)
+    i1c = i0c + 1
+    out = arr[:, i0c, :] * (1.0 - w)[None, :, None] + arr[:, i1c, :] * w[None, :, None]
+    out[:, t_src < 0, :] = arr[:, :1, :]
+    out[:, t_src > H - 1, :] = arr[:, -1:, :]
+    return out
+
+
+def _best_uniform_lag(src, ref, max_shift_bins=20):
+    """寻找 lag 使 _uniform_shift_rt(src, lag) 最接近 ref（src 峰在 100、ref 峰在 107 时返回 +7）。"""
+    a = src[1] if src.shape[0] > 1 else src[0]
+    b = ref[1] if ref.shape[0] > 1 else ref[0]
+    H = a.shape[0]
+    nfft = 1 << int(2 * H - 1).bit_length()
+    cc = np.fft.irfft(
+        np.conj(np.fft.rfft(a, nfft, axis=0)) * np.fft.rfft(b, nfft, axis=0),
+        nfft, axis=0,
+    ).sum(axis=1)
+    lags = np.arange(-max_shift_bins, max_shift_bins + 1)
+    vals = cc[lags % nfft]
+    best = int(np.argmax(vals))
+    lag = float(lags[best])
+    if 0 < best < len(vals) - 1:
+        ym1, y0, yp1 = float(vals[best - 1]), float(vals[best]), float(vals[best + 1])
+        denom = ym1 - 2.0 * y0 + yp1
+        if abs(denom) > 1e-12:
+            lag += float(np.clip(0.5 * (ym1 - yp1) / denom, -0.5, 0.5))
+    return float(np.clip(lag, -max_shift_bins, max_shift_bins))
+
+
+def compute_spec_pair_basis(ds_train, product_col, num_pcs=20,
+                            input_transform=None, max_workers=8):
+    """只用给定训练子集（ds_train 已限定为 train_idx）估计批次间谱形漂移正交基。
+
+    步骤：
+      1. 按 (batch_idx, product) 求训练组均值谱 M_{p,b}；
+      2. 用每个产品样本加权均值 mu_p 作为参考，去掉每个组均值的统一 RT 平移（线性插值、边缘不循环）；
+      3. 残差 V = M_{p,b,aligned} - mu_p 中心化后做 Gram 特征分解，取前 K 个正交主方向 B_k；
+      4. 返回单位正交基 basis (K,C,H,W) 与训练残差范数中位数 resid_norm_median。
+    """
+    if num_pcs < 1:
+        raise ValueError("spec_pair_num_pcs 必须为正整数")
+    df = ds_train.df
+    group_map = df.groupby(["batch_idx", product_col], sort=True).indices
+    if len(group_map) < 2:
+        raise ValueError("spec_pair 需要至少两个训练批次×产品组才能估计残差基")
+
+    paths = [ds_train._resolve_tensor_path(tp) for tp in df["tensor_path"]]
+    tensor_cache = ds_train._tensor_cache
+    keys = list(group_map.keys())
+    pos_lists = [list(group_map[k]) for k in keys]
+
+    def _work(pos_list):
+        acc = None
+        cnt = 0
+        for i in pos_list:
+            p = paths[i]
+            cached = tensor_cache.get(str(p)) if tensor_cache is not None else None
+            if cached is not None:
+                t = np.asarray(cached, dtype=np.float32)
+            else:
+                with np.load(p) as data:
+                    t = data["tensor"].astype(np.float32)
+            if input_transform is not None:
+                t = input_transform(t)
+            if acc is None:
+                acc = np.zeros(t.shape, dtype=np.float64)
+            acc += t
+            cnt += 1
+        return (acc / cnt).astype(np.float32), int(cnt)
+
+    workers = max(1, min(int(max_workers), len(pos_lists)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(_work, pos_lists))
+    group_means = [r[0] for r in results]
+    counts = np.array([r[1] for r in results], dtype=np.float64)
+
+    # 每个产品在训练集内的样本加权均值 mu_p（与训练原型谱均值同口径）
+    prod_names = sorted({k[1] for k in keys})
+    mu_prod = {}
+    for pname in prod_names:
+        idxs = [i for i, k in enumerate(keys) if k[1] == pname]
+        w = counts[idxs]
+        acc = np.zeros_like(group_means[idxs[0]], dtype=np.float64)
+        for i in idxs:
+            acc += group_means[i].astype(np.float64) * counts[i]
+        mu_prod[pname] = (acc / w.sum()).astype(np.float32)
+
+    aligned_resids = []
+    lag_abs_list = []
+    for key, M in zip(keys, group_means):
+        ref = mu_prod[key[1]]
+        lag = _best_uniform_lag(M, ref, max_shift_bins=min(20, M.shape[1] // 4))
+        M_aligned = _uniform_shift_rt(M, lag)
+        aligned_resids.append(M_aligned - ref)
+        lag_abs_list.append(abs(lag))
+
+    N = len(aligned_resids)
+    shape_chw = aligned_resids[0].shape
+    V_flat = np.stack(aligned_resids, axis=0).reshape(N, -1).astype(np.float32)
+    resid_norms = np.linalg.norm(V_flat, axis=1)
+    resid_norm_median = float(np.median(resid_norms))
+
+    Vc = V_flat - V_flat.mean(axis=0, keepdims=True)
+    G = np.zeros((N, N), dtype=np.float64)
+    for s in range(0, N, 16):
+        e = min(N, s + 16)
+        G[s:e] = Vc[s:e].astype(np.float64) @ Vc.T
+    G = 0.5 * (G + G.T)
+    evals, evecs = np.linalg.eigh(G)
+    order = np.argsort(evals)[::-1]
+    evals = np.maximum(evals[order], 0.0)
+    evecs = evecs[:, order]
+    total_ev = max(float(evals.sum()), 1e-12)
+
+    basis_list = []
+    ev_ratio_list = []
+    for k in range(min(int(num_pcs), N - 1)):
+        if evals[k] <= 1e-8 * max(float(evals[0]), 1e-12):
+            break
+        u_k = evecs[:, k]
+        b_k = (u_k @ Vc) / np.sqrt(evals[k])
+        b_k = b_k / max(np.linalg.norm(b_k), 1e-12)  # 消除 float32 舍入保证单位范数
+        basis_list.append(b_k.reshape(shape_chw).astype(np.float32))
+        ev_ratio_list.append(float(evals[k] / total_ev))
+    if not basis_list:
+        raise ValueError("训练批次残差几乎为零，无法构建 spec_pair 基向量")
+    basis = np.stack(basis_list, axis=0)
+
+    return {
+        "basis": basis,
+        "resid_norm_median": resid_norm_median,
+        "pc_explained_var_ratio": ev_ratio_list,
+        "basis_total_var_share": float(sum(ev_ratio_list)),
+        "num_groups": int(N),
+        "num_train_samples": int(counts.sum()),
+        "mean_abs_aligned_lag_bins": float(np.mean(lag_abs_list)),
+    }
 
 
 def _available_memory_bytes():

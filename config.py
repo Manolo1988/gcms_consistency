@@ -247,6 +247,11 @@ class Config:
     rt_pair_enabled: bool = False             # RT 成对训练独立开关；权重为0仍生成两路
     rt_pair_shift_seconds: float = 0.0        # 配对 RT 平移最大绝对秒数；启用时显式指定
     lambda_rt_consistency: float = 0.0        # 两路归一化 z 的平方距离约束权重
+    spec_pair_enabled: bool = False           # 非RT批次漂移谱形配对开关（仅用训练集批次残差主成分合成）
+    lambda_spec_consistency: float = 0.0      # spec 两路归一化 z 平方距离权重；0 表示仅成对扰动增强
+    spec_pair_num_pcs: int = 20               # 训练集批次残差主成分个数 K（只用训练集 train_idx 拟合）
+    spec_pair_norm_min: float = 0.6           # 合成扰动范数下限系数（乘训练批次残差范数中位数）
+    spec_pair_norm_max: float = 1.8           # 合成扰动范数上限系数（覆盖超出训练经验的漂移组合）
     supcon_temperature: float = 0.07          # SupCon 温度参数
     proto_margin: float = 1.5                 # 原型损失推斥间距
     hard_pair_margin: float = 0.40            # 易混对最近异类原型至少远出该距离(增大)

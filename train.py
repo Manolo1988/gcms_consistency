@@ -23,6 +23,7 @@ from dataset import (
     GCMSDataset,
     GCMSAugmentation,
     attach_shared_tensor_cache,
+    compute_spec_pair_basis,
     create_data_split,
     load_data_split,
 )
@@ -344,7 +345,7 @@ def _move_batch_to_device(batch, device, channels_last=False):
     for k, v in batch.items():
         if torch.is_tensor(v):
             v = v.to(device, non_blocking=True)
-            if k in {"input", "input_rt_pair"} and channels_last and v.ndim == 4:
+            if k in {"input", "input_rt_pair", "input_spec_pair"} and channels_last and v.ndim == 4:
                 v = v.contiguous(memory_format=torch.channels_last)
         batch_dev[k] = v
     return batch_dev
@@ -451,6 +452,8 @@ def build_loaders(metadata_csv, train_idx, val_idx, cfg, product_col,
                   input_transform=None, device=None, augmentation_enabled=True):
     if getattr(cfg, "rt_pair_enabled", False) and not augmentation_enabled:
         raise ValueError("RT 成对训练要求启用训练集增强")
+    if getattr(cfg, "spec_pair_enabled", False) and not augmentation_enabled:
+        raise ValueError("非RT谱形配对训练要求启用训练集增强")
     aug = GCMSAugmentation(cfg) if augmentation_enabled else None
     if aug is not None and aug.rt_pair_enabled:
         print(
@@ -464,6 +467,42 @@ def build_loaders(metadata_csv, train_idx, val_idx, cfg, product_col,
     ds_train = GCMSDataset(metadata_csv, product_col=product_col,
                                                      augmentation=aug, indices=train_idx,
                                                      input_transform=input_transform)
+    if aug is not None and getattr(aug, "spec_pair_enabled", False):
+        spec_basis_info = compute_spec_pair_basis(
+            ds_train, product_col,
+            num_pcs=int(getattr(cfg, "spec_pair_num_pcs", 20)),
+            input_transform=input_transform,
+        )
+        aug.set_spec_pair_basis(
+            spec_basis_info["basis"], spec_basis_info["resid_norm_median"]
+        )
+        out_dir = Path(cfg.output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out_dir / "spec_pair_basis.npz",
+            basis=spec_basis_info["basis"],
+            pc_explained_var_ratio=np.asarray(
+                spec_basis_info["pc_explained_var_ratio"], dtype=np.float32
+            ),
+        )
+        basis_meta = {
+            k: v for k, v in spec_basis_info.items() if k != "basis"
+        }
+        basis_meta["lambda_spec_consistency"] = float(
+            getattr(cfg, "lambda_spec_consistency", 0.0)
+        )
+        (out_dir / "spec_pair_basis_meta.json").write_text(
+            json.dumps(basis_meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(
+            f"  [Spec pair] 仅用训练集 train_idx ({spec_basis_info['num_train_samples']} 样本, "
+            f"{spec_basis_info['num_groups']} 个批次×产品组) 拟合非RT漂移基: "
+            f"K={spec_basis_info['basis'].shape[0]}, 累计方差占比={spec_basis_info['basis_total_var_share']:.4f}, "
+            f"残差范数中位数={spec_basis_info['resid_norm_median']:.2f}, "
+            f"范数系数范围=[{aug.spec_pair_norm_min:g}, {aug.spec_pair_norm_max:g}], "
+            f"lambda_spec_consistency={float(getattr(cfg, 'lambda_spec_consistency', 0.0)):g}；"
+            "验证/原型注册使用无增强输入"
+        )
     ds_val = GCMSDataset(metadata_csv, product_col=product_col,
                                                  augmentation=None, indices=val_idx,
                                                  input_transform=input_transform)
@@ -630,6 +669,7 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
     amp_dtype = _amp_dtype(cfg) if cfg is not None else torch.float16
     channels_last = _channels_last_enabled(cfg, device) if cfg is not None else False
     rt_pair_enabled = bool(getattr(cfg, "rt_pair_enabled", False))
+    spec_pair_enabled = bool(getattr(cfg, "spec_pair_enabled", False))
 
     # DANN alpha 渐进增大
     p = epoch / total_epochs
@@ -665,7 +705,20 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
                               and getattr(cfg, "recon_batch_conditioning", False))
                           else None),
             )
-            if rt_pair_enabled:
+            if spec_pair_enabled:
+                if "input_spec_pair" not in batch_dev:
+                    raise ValueError("已启用非RT谱形配对训练，但当前 batch 缺少 input_spec_pair")
+                paired_out = model(
+                    batch_dev["input_spec_pair"],
+                    batch_id=(batch_dev["batch"]
+                              if getattr(cfg, "recon_batch_conditioning", False)
+                              else None),
+                )
+                losses = criterion.forward_paired_spec(out, paired_out, batch_dev)
+                losses["spec_pair_norm_ratio"] = (
+                    batch_dev["spec_pair_norm_ratio"].float().mean()
+                )
+            elif rt_pair_enabled:
                 # 两组均做两次相同结构的前向；不能按一致性权重跳过第二路。
                 paired_out = model(
                     batch_dev["input_rt_pair"],
@@ -913,6 +966,12 @@ def run_fold(fold_idx, train_idx, val_idx, batch_name, metadata_csv, cfg):
                   f"consistency={m_train['rt_consistency']:.4f} "
                   f"weighted={m_train['rt_consistency_weighted']:.4f} "
                   f"mean_abs_shift={m_train['rt_shift_abs_seconds']:.2f}s")
+        if getattr(cfg, "spec_pair_enabled", False):
+            print(f"    Spec pair: base={m_train['view_base_total']:.4f} "
+                  f"spec={m_train['view_pair_total']:.4f} "
+                  f"consistency={m_train['spec_consistency']:.4f} "
+                  f"weighted={m_train['spec_consistency_weighted']:.4f} "
+                  f"norm_ratio={m_train['spec_pair_norm_ratio']:.3f}")
 
         epoch_num = epoch + 1
         eval_interval, in_final_stage = _resolve_eval_interval(cfg, epoch_num, cfg.epochs)
@@ -1231,6 +1290,12 @@ def train_single_model(cfg: Config):
                   f"consistency={m_train['rt_consistency']:.4f} "
                   f"weighted={m_train['rt_consistency_weighted']:.4f} "
                   f"mean_abs_shift={m_train['rt_shift_abs_seconds']:.2f}s")
+        if getattr(cfg, "spec_pair_enabled", False):
+            print(f"    Spec pair: base={m_train['view_base_total']:.4f} "
+                  f"spec={m_train['view_pair_total']:.4f} "
+                  f"consistency={m_train['spec_consistency']:.4f} "
+                  f"weighted={m_train['spec_consistency_weighted']:.4f} "
+                  f"norm_ratio={m_train['spec_pair_norm_ratio']:.3f}")
 
         epoch_num = epoch + 1
         eval_interval, in_final_stage = _resolve_eval_interval(cfg, epoch_num, cfg.epochs)

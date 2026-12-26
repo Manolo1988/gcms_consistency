@@ -291,6 +291,17 @@ class UnifiedLoss(nn.Module):
         if self.rt_pair_enabled and not cfg.embed_normalize:
             raise ValueError("RT 一致性实验要求使用与推理一致的归一化 z")
 
+        self.spec_pair_enabled = bool(getattr(cfg, "spec_pair_enabled", False))
+        self.lam_spec_consistency = float(getattr(cfg, "lambda_spec_consistency", 0.0))
+        if self.spec_pair_enabled and self.rt_pair_enabled:
+            raise ValueError("spec_pair_enabled 与 rt_pair_enabled 不能同时开启")
+        if not (0.0 <= self.lam_spec_consistency < float("inf")):
+            raise ValueError("spec 一致性权重必须为有限非负数")
+        if self.lam_spec_consistency > 0 and not self.spec_pair_enabled:
+            raise ValueError("spec 一致性损失要求启用 spec_pair_enabled")
+        if self.spec_pair_enabled and not cfg.embed_normalize:
+            raise ValueError("spec 配对实验要求使用与推理一致的归一化 z")
+
     def set_label_names(self, label_names):
         self.hard_pair_loss.set_label_names(label_names)
 
@@ -325,6 +336,37 @@ class UnifiedLoss(nn.Module):
         losses["view_pair_total"] = paired_losses["total"]
         losses["rt_consistency"] = consistency
         losses["rt_consistency_weighted"] = weighted
+        losses["total"] = losses["total"] + weighted
+        return losses
+
+    def forward_paired_spec(self, model_out, paired_out, batch):
+        """非RT谱形配对损失：两路原有损失取平均，约束 Dropout 前归一化 z（与推理空间一致）。"""
+        if not self.spec_pair_enabled:
+            raise ValueError("spec 配对损失要求启用 spec_pair_enabled")
+        if self.lam_spec_consistency > 0 and not (
+            model_out.get("z_consistency_pre_dropout", False)
+            and paired_out.get("z_consistency_pre_dropout", False)
+        ):
+            raise ValueError(
+                "spec 一致性约束要求模型提供 Dropout 前的推理嵌入；当前骨干暂不支持"
+            )
+        z = model_out.get("z_consistency")
+        paired_z = paired_out.get("z_consistency")
+        if z is None or paired_z is None:
+            z, paired_z = model_out["z"], paired_out["z"]
+        if z.ndim != 2 or z.shape != paired_z.shape or z.shape[0] == 0:
+            raise ValueError("两路 spec 嵌入必须是相同形状的非空二维张量")
+        paired_batch = dict(batch, input=batch["input_spec_pair"])
+        base_losses = self(model_out, batch)
+        paired_losses = self(paired_out, paired_batch)
+        losses = {key: 0.5 * (value + paired_losses[key])
+                  for key, value in base_losses.items()}
+        consistency = (z.float() - paired_z.float()).square().sum(dim=1).mean()
+        weighted = self.lam_spec_consistency * consistency
+        losses["view_base_total"] = base_losses["total"]
+        losses["view_pair_total"] = paired_losses["total"]
+        losses["spec_consistency"] = consistency
+        losses["spec_consistency_weighted"] = weighted
         losses["total"] = losses["total"] + weighted
         return losses
 
