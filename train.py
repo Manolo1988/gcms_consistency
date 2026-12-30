@@ -5,6 +5,7 @@
 
 训练单一模型 (非 LOBO), 数据划分由 prepared_data/split.json 决定。
 """
+from contextlib import contextmanager
 import copy
 import json, time
 import os
@@ -12,7 +13,7 @@ import random
 from pathlib import Path
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Subset, WeightedRandomSampler
+from torch.utils.data import DataLoader, RandomSampler, Subset, WeightedRandomSampler
 from tqdm import tqdm
 from sklearn.metrics import f1_score, roc_auc_score
 
@@ -71,8 +72,15 @@ def _seed_worker(worker_id):
     random.seed(worker_seed)
 
 
+def _seed_dataloaders_enabled(cfg):
+    return bool(
+        getattr(cfg, "deterministic", False)
+        or getattr(cfg, "seed_dataloaders", False)
+    )
+
+
 def _make_generator(cfg, salt):
-    if not bool(getattr(cfg, "deterministic", False)):
+    if not _seed_dataloaders_enabled(cfg):
         return None
     generator = torch.Generator()
     generator.manual_seed(int(getattr(cfg, "seed", 42)) + int(salt))
@@ -131,6 +139,13 @@ def _resolve_eval_interval(cfg, epoch_num, total_epochs):
     return interval, in_final_stage
 
 
+_OPEN_SELECT_MODES = {
+    "open", "open_set", "open_fpr95",
+    "pseudo_auroc", "pseudo_unknown_auroc",
+    "pseudo_fpr95", "pseudo_1_minus_fpr95",
+}
+
+
 def _select_checkpoint_score(val_m, cfg):
     """Return the validation score used for best-checkpoint selection."""
     mode = str(getattr(cfg, "model_select_metric", "metric") or "metric").lower()
@@ -145,6 +160,10 @@ def _select_checkpoint_score(val_m, cfg):
         "open": "open_set",
         "open_set": "open_set",
         "open_fpr95": "open_set",
+        "pseudo_auroc": "pseudo_unknown_auroc",
+        "pseudo_unknown_auroc": "pseudo_unknown_auroc",
+        "pseudo_fpr95": "pseudo_1_minus_fpr95",
+        "pseudo_1_minus_fpr95": "pseudo_1_minus_fpr95",
     }
     key = aliases.get(mode, mode)
     if key not in val_m:
@@ -152,17 +171,24 @@ def _select_checkpoint_score(val_m, cfg):
         key = "metric"
     value = float(val_m.get(key, float("nan")))
     if not np.isfinite(value):
-        if key == "open_set" and np.isfinite(val_m.get("metric", np.nan)):
-            print("    -> pseudo-open metric unavailable, fallback to metric")
-            return float(val_m["metric"]), "metric"
+        if mode in _OPEN_SELECT_MODES and np.isfinite(val_m.get("macro_f1", np.nan)):
+            print("    -> pseudo-open metric unavailable, fallback to macro_f1")
+            return float(val_m["macro_f1"]), "macro_f1"
         value = -1e9
     return value, key
 
 
 def _checkpoint_improved(val_m, cfg, score, best_score, best_tiebreak, min_delta):
+    mode = str(getattr(cfg, "model_select_metric", "metric") or "metric").lower()
     if getattr(cfg, "evaluation_protocol", "standard") == "light_cnn_v1":
-        from light_cnn_protocol import selection_key
-        return selection_key(val_m) > (best_score, best_tiebreak)
+        if mode in {"metric", "val_metric", "macro_f1"}:
+            from light_cnn_protocol import selection_key
+            return selection_key(val_m) > (best_score, best_tiebreak)
+        # Explicit non-macro-F1 selection (e.g. open_set / pseudo_auroc):
+        # compare select_score (passed in as score/best_score) with balanced_accuracy tiebreak.
+        return (float(score), float(val_m.get("balanced_accuracy", 0.0))) > (
+            float(best_score), float(best_tiebreak)
+        )
     return score > best_score + min_delta
 
 
@@ -260,6 +286,8 @@ def _validate_open_set_proxy(model, val_dataset, val_loader, proto_store,
     return {"open_set": select_score,
             "pseudo_unknown_auroc": pseudo_auroc,
             "pseudo_unknown_fpr95": pseudo_fpr95,
+            "pseudo_1_minus_fpr95": (1.0 - pseudo_fpr95 if np.isfinite(pseudo_fpr95)
+                                     else float("nan")),
             "fewshot_3shot_acc": shot3,
             "pseudo_unknown_products": used}
 
@@ -303,7 +331,7 @@ def _loader_runtime_kwargs(cfg, device, generator=None):
         "num_workers": workers,
         "pin_memory": pin_memory,
     }
-    if bool(getattr(cfg, "deterministic", False)):
+    if _seed_dataloaders_enabled(cfg):
         kwargs["worker_init_fn"] = _seed_worker
         if generator is not None:
             kwargs["generator"] = generator
@@ -661,8 +689,107 @@ def _build_balanced_sampler(dataset, generator=None):
     return sampler
 
 
+@contextmanager
+def _frozen_batchnorm_for_aux(model):
+    """临时将所有 BatchNorm 切为 eval 模式，保留梯度但冻结 running 统计量。
+
+    用于训练期伪未知前向：既防止少量 RJD 样本污染已知类的 running_mean/var，
+    也让 RJD 按已知类统计量(而非 RJD 自己的小批统计量)做归一化。
+    """
+    bn_states = []
+    for module in model.modules():
+        if isinstance(module, torch.nn.modules.batchnorm._BatchNorm):
+            bn_states.append((module, module.training))
+            module.eval()
+    try:
+        yield
+    finally:
+        for module, was_training in bn_states:
+            module.train(was_training)
+
+
+class _AuxPrototypeBuffer:
+    """滑动窗口原型缓冲：公式与 PrototypeStore.register 一致(均值中心 + 95% 半径)。
+
+    接收 Dropout 前的归一化嵌入 z_consistency(与推理 encode 尺度对齐)，
+    只用于训练期伪未知推离损失的参考目标，不参与正式原型注册，也不进分类头。
+    """
+
+    def __init__(self, num_classes, target_radius_norm=1.2, capacity=64):
+        self.num_classes = int(num_classes)
+        self.target = float(target_radius_norm)
+        self.capacity = max(int(capacity), 4)
+        self._z = {c: [] for c in range(self.num_classes)}
+
+    def update(self, z_main, labels_main):
+        z = z_main.detach()
+        y = labels_main.detach()
+        for c in range(self.num_classes):
+            sel = z[y == c]
+            for row in sel:
+                self._z[c].append(row)
+            if len(self._z[c]) > self.capacity:
+                self._z[c] = self._z[c][-self.capacity:]
+
+    def loss(self, z_aux):
+        import torch.nn.functional as F
+        valid = [c for c in range(self.num_classes) if len(self._z[c]) >= 2]
+        if not valid or z_aux.shape[0] == 0:
+            zero = (z_aux.sum() * 0.0)
+            return zero, zero.detach()
+        protos, radii = [], []
+        for c in valid:
+            buf = torch.stack(self._z[c], dim=0).float()
+            proto = buf.mean(dim=0)
+            d = torch.linalg.vector_norm(buf - proto.unsqueeze(0), dim=1)
+            r = torch.quantile(d, 0.95).clamp(min=1e-6)
+            protos.append(proto)
+            radii.append(r)
+        P = torch.stack(protos, dim=0).to(z_aux.device)
+        R = torch.stack(radii, dim=0).to(z_aux.device)
+        dist = torch.cdist(z_aux.float(), P.float())
+        d1, idx = dist.min(dim=1)
+        nd1 = d1 / R[idx]
+        loss = F.relu(self.target - nd1).mean()
+        return loss, nd1.mean().detach()
+
+
+def _build_aux_unknown_loader(metadata_csv, cfg, product_col, ds_train,
+                              input_transform, steps_per_epoch, device):
+    """构建训练期伪未知 DataLoader；lambda_aux_unknown<=0 时完全惰性返回(不碰 RNG)。"""
+    lam = float(getattr(cfg, "lambda_aux_unknown", 0.0) or 0.0)
+    if lam <= 0:
+        return None, None
+    if getattr(cfg, "rt_pair_enabled", False) or getattr(cfg, "spec_pair_enabled", False):
+        raise ValueError("lambda_aux_unknown 暂不与 rt_pair/spec_pair 同时开启")
+    split_path = Path(cfg.prepared_dir) / "split.json"
+    with open(split_path, encoding="utf-8") as f:
+        split = json.load(f)
+    aux_idx = list(split.get("aux_unknown_train_idx", []) or [])
+    if not aux_idx:
+        raise ValueError(
+            "开启 --lambda_aux_unknown 后需要 split.json 含非空 aux_unknown_train_idx；"
+            "请使用 --prepared_dir 指向 dual_channel_no_pca_sixclass_auxunknown"
+        )
+    aux_bs = int(getattr(cfg, "aux_unknown_batch_size", 16) or 16)
+    ds_aux = GCMSDataset(
+        metadata_csv, product_col=product_col, augmentation=ds_train.aug,
+        indices=aux_idx, input_transform=input_transform,
+    )
+    sampler = RandomSampler(
+        ds_aux, replacement=True, num_samples=int(steps_per_epoch) * aux_bs,
+        generator=_make_generator(cfg, 105),
+    )
+    loader_aux = DataLoader(
+        ds_aux, batch_size=aux_bs, sampler=sampler, drop_last=True,
+        **_loader_runtime_kwargs(cfg, device, generator=_make_generator(cfg, 106)),
+    )
+    return loader_aux, ds_aux
+
+
 def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
-                    total_epochs, cfg=None, scaler=None):
+                    total_epochs, cfg=None, scaler=None, loader_aux=None,
+                    aux_buffer=None):
     model.train()
     running = {}
     amp_enabled = _cuda_amp_enabled(cfg, device) if cfg is not None else False
@@ -684,10 +811,21 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
         ncols=100,
         disable=not _progress_enabled(),
     )
+    aux_iter = iter(loader_aux) if loader_aux is not None else None
+    lam_aux = float(getattr(cfg, "lambda_aux_unknown", 0.0) or 0.0) if cfg is not None else 0.0
     for batch in pbar:
         batch_dev = _move_batch_to_device(
             batch, device, channels_last=channels_last
         )
+        if loader_aux is not None:
+            try:
+                aux_batch = next(aux_iter)
+            except StopIteration:
+                aux_iter = iter(loader_aux)
+                aux_batch = next(aux_iter)
+            aux_x = _move_batch_to_device(
+                aux_batch, device, channels_last=channels_last
+            )["input"]
         x = batch_dev["input"]
         if rt_pair_enabled and "input_rt_pair" not in batch_dev:
             raise ValueError("已启用 RT 成对训练，但当前 batch 缺少 input_rt_pair")
@@ -732,7 +870,27 @@ def train_one_epoch(model, loader, criterion, optimizer, device, epoch,
                 )
             else:
                 losses = criterion(out, batch_dev)
-            loss = losses["total"]
+            if loader_aux is not None and aux_buffer is not None and lam_aux > 0:
+                if not (out.get("z_consistency_pre_dropout", False)
+                        and out.get("z_consistency") is not None):
+                    raise ValueError(
+                        "lambda_aux_unknown 要求模型提供 Dropout 前的归一化嵌入 z_consistency；"
+                        "当前骨干暂不支持"
+                    )
+                with _frozen_batchnorm_for_aux(model):
+                    aux_out = model(aux_x, batch_id=None)
+                if not (aux_out.get("z_consistency_pre_dropout", False)
+                        and aux_out.get("z_consistency") is not None):
+                    raise ValueError(
+                        "lambda_aux_unknown 要求模型在伪未知前向中也提供 Dropout 前的 z_consistency"
+                    )
+                aux_buffer.update(out["z_consistency"], batch_dev["product"])
+                l_aux, aux_nd1 = aux_buffer.loss(aux_out["z_consistency"])
+                losses["aux_unknown"] = l_aux
+                losses["aux_radius_norm_d1"] = aux_nd1
+                loss = losses["total"] + lam_aux * l_aux
+            else:
+                loss = losses["total"]
 
         if amp_enabled and scaler is not None:
             scaler.scale(loss).backward()
@@ -946,12 +1104,25 @@ def run_fold(fold_idx, train_idx, val_idx, batch_name, metadata_csv, cfg):
     swa_state = None
     swa_count = 0
 
+    loader_aux, ds_aux = _build_aux_unknown_loader(
+        metadata_csv, cfg, product_col, ds_train, input_transform,
+        steps_per_epoch=len(loader_train), device=device)
+    aux_buffer = None
+    if loader_aux is not None:
+        aux_buffer = _AuxPrototypeBuffer(
+            num_classes=ds_train.num_products,
+            target_radius_norm=float(getattr(cfg, "aux_unknown_target_radius_norm", 1.2)),
+            capacity=int(getattr(cfg, "aux_unknown_buffer_per_class", 64)),
+        )
+
     for epoch in range(cfg.epochs):
         m_train = train_one_epoch(model, loader_train, criterion, optimizer,
-                                  device, epoch, cfg.epochs, cfg=cfg, scaler=scaler)
+                                  device, epoch, cfg.epochs, cfg=cfg, scaler=scaler,
+                                  loader_aux=loader_aux, aux_buffer=aux_buffer)
         scheduler.step()
 
         # 关闭 tqdm 时仍保留每轮可观测日志，避免看起来像“卡住”
+        aux_log = (f"aux_unk={m_train.get('aux_unknown',0):.4f} ") if loader_aux is not None else ""
         print(f"  Epoch {epoch+1}/{cfg.epochs}  "
               f"supcon={m_train.get('supcon',0):.3f} "
               f"cls={m_train.get('cls',0):.3f} "
@@ -959,7 +1130,7 @@ def run_fold(fold_idx, train_idx, val_idx, batch_name, metadata_csv, cfg):
               f"proto={m_train.get('proto',0):.3f} "
               f"hardpair={m_train.get('hardpair',0):.3f} "
               f"recon={m_train.get('recon',0):.3f} "
-              f"total={m_train.get('total',0):.3f}")
+              f"{aux_log}total={m_train.get('total',0):.3f}")
         if getattr(cfg, "rt_pair_enabled", False):
             print(f"    RT pair: base={m_train['view_base_total']:.4f} "
                   f"shifted={m_train['view_pair_total']:.4f} "
@@ -1000,9 +1171,7 @@ def run_fold(fold_idx, train_idx, val_idx, batch_name, metadata_csv, cfg):
             val_acc = float(val_m["acc"])
             val_metric = float(val_m["metric"])
             val_auroc = float(val_m["auroc_correct"])
-            if str(getattr(cfg, "model_select_metric", "metric")).lower() in {
-                "open", "open_set", "open_fpr95"
-            }:
+            if str(getattr(cfg, "model_select_metric", "metric")).lower() in _OPEN_SELECT_MODES:
                 val_m.update(_validate_open_set_proxy(
                     model, ds_val, loader_val, val_proto,
                     label_names, device, cfg))
@@ -1165,7 +1334,8 @@ def train_single_model(cfg: Config):
     if bool(getattr(cfg, "deterministic", False)):
         print("  Deterministic mode: enabled (AMP/TF32/cuDNN benchmark disabled)")
     else:
-        print(f"  [Speed] deterministic=False, amp={bool(getattr(cfg, 'amp_enabled', True))}, "
+        print(f"  [Speed] deterministic=False, seed_loaders={_seed_dataloaders_enabled(cfg)}, "
+              f"amp={bool(getattr(cfg, 'amp_enabled', True))}, "
               f"tf32={bool(getattr(cfg, 'allow_tf32', True))}, "
               f"benchmark={bool(getattr(cfg, 'cuda_benchmark', True))}, "
               f"tensor_cache={bool(getattr(cfg, 'dataset_cache_in_memory', False))}, "
@@ -1236,9 +1406,24 @@ def train_single_model(cfg: Config):
     ds_train_noaug.df["batch_label"] = ds_train.batch_enc.transform(
         ds_train_noaug.df["batch_idx"])
 
+    loader_aux, ds_aux = _build_aux_unknown_loader(
+        metadata_csv, cfg, product_col, ds_train, input_transform,
+        steps_per_epoch=len(loader_train), device=device)
+    aux_buffer = None
+    if loader_aux is not None:
+        aux_buffer = _AuxPrototypeBuffer(
+            num_classes=ds_train.num_products,
+            target_radius_norm=float(getattr(cfg, "aux_unknown_target_radius_norm", 1.2)),
+            capacity=int(getattr(cfg, "aux_unknown_buffer_per_class", 64)),
+        )
+        print(f"  [Aux Unknown] 训练期伪未知推离开启: {len(ds_aux)} 样本, "
+              f"batch={cfg.aux_unknown_batch_size}, λ={cfg.lambda_aux_unknown}, "
+              f"目标 d1/r={aux_buffer.target} (BN统计量冻结, 使用Dropout前z_consistency)")
+
+    cache_list = [ds_train, ds_val, ds_train_noaug] + ([ds_aux] if ds_aux is not None else [])
     if bool(getattr(cfg, "dataset_cache_in_memory", False)):
         attach_shared_tensor_cache(
-            [ds_train, ds_val, ds_train_noaug],
+            cache_list,
             max_items=int(getattr(cfg, "dataset_cache_max_items", 4096)),
         )
 
@@ -1277,7 +1462,8 @@ def train_single_model(cfg: Config):
 
     for epoch in range(cfg.epochs):
         m_train = train_one_epoch(model, loader_train, criterion, optimizer,
-                                  device, epoch, cfg.epochs, cfg=cfg, scaler=scaler)
+                                  device, epoch, cfg.epochs, cfg=cfg, scaler=scaler,
+                                  loader_aux=loader_aux, aux_buffer=aux_buffer)
         scheduler.step()
         if frozen_protocol:
             from light_cnn_protocol import write_json
@@ -1285,6 +1471,8 @@ def train_single_model(cfg: Config):
             write_json(training_history, Path(cfg.output_dir) / "training_history.json")
 
         # 关闭 tqdm 时仍保留每轮可观测日志，避免看起来像“卡住”
+        aux_log = (f"aux_unk={m_train.get('aux_unknown',0):.4f} "
+                   f"aux_nd1={m_train.get('aux_radius_norm_d1',0):.3f} ") if loader_aux is not None else ""
         print(f"  Epoch {epoch+1}/{cfg.epochs}  "
               f"supcon={m_train.get('supcon',0):.3f} "
               f"cls={m_train.get('cls',0):.3f} "
@@ -1292,7 +1480,7 @@ def train_single_model(cfg: Config):
               f"proto={m_train.get('proto',0):.3f} "
               f"hardpair={m_train.get('hardpair',0):.3f} "
               f"recon={m_train.get('recon',0):.3f} "
-              f"total={m_train.get('total',0):.3f}")
+              f"{aux_log}total={m_train.get('total',0):.3f}")
 
         if getattr(cfg, "rt_pair_enabled", False):
             print(f"    RT pair: base={m_train['view_base_total']:.4f} "
@@ -1334,9 +1522,7 @@ def train_single_model(cfg: Config):
             val_acc = float(val_m["acc"])
             val_metric = float(val_m["metric"])
             val_auroc = float(val_m["auroc_correct"])
-            if str(getattr(cfg, "model_select_metric", "metric")).lower() in {
-                "open", "open_set", "open_fpr95"
-            }:
+            if str(getattr(cfg, "model_select_metric", "metric")).lower() in _OPEN_SELECT_MODES:
                 val_m.update(_validate_open_set_proxy(
                     model, ds_val, loader_val, val_proto,
                     label_names, device, cfg))

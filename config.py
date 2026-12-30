@@ -219,6 +219,11 @@ class Config:
     model_select_pseudo_unknown_min_samples: int = 5
     model_select_pseudo_unknown_max_products: int = 7
     model_select_save_checkpoints: bool = False
+    # RJD 等训练期伪未知样本的推离损失(outlier exposure, 不进入分类头与原型库)
+    lambda_aux_unknown: float = 0.0        # 0=关闭; >0 时要求 split.json 含 aux_unknown_train_idx
+    aux_unknown_batch_size: int = 16       # 每次训练步额外抽取的伪未知样本数
+    aux_unknown_target_radius_norm: float = 1.2  # 目标 d1/r(已知 95% 半径约为 1.0), 推出去即停
+    aux_unknown_buffer_per_class: int = 64 # 各类用于估计原型与 95% 半径的滑动窗口样本数
     early_stop_patience: int = 0           # 早停耐心(验证次数), 0=关闭
     min_epochs_before_early_stop: int = 0  # 早停前最少训练 epoch, 0=按比例自动计算
     min_epoch_ratio_before_early_stop: float = 0.6  # 早停前最少训练比例
@@ -373,6 +378,7 @@ class Config:
     torch_compile: bool = False                # PyTorch 2 compile; 首轮较慢
     cuda_benchmark: bool = True                # 固定输入尺寸下启用 cuDNN benchmark
     deterministic: bool = False                # 正式复现/消融时启用严格确定性路径
+    seed_dataloaders: bool = False             # 即使 deterministic=False 也固定采样器/worker 种子(--fast_train 会开启)
 
     # ── 产品标签粒度 ─────────────────────────────────────
     product_granularity: str = "fine"

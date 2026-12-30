@@ -445,8 +445,25 @@ def main():
     parser.add_argument("--eval_final_start_ratio", type=float, default=None,
                         help="切换到后期收敛验证间隔的训练进度比例")
     parser.add_argument("--model_select_metric", type=str, default=None,
-                        choices=["open_set", "metric", "acc", "auroc", "auroc_correct", "macro_f1"],
-                        help="训练中 best checkpoint 的选择指标")
+                        choices=["open_set", "open", "open_fpr95", "pseudo_auroc",
+                                 "pseudo_unknown_auroc", "pseudo_fpr95",
+                                 "metric", "acc", "auroc", "auroc_correct", "macro_f1"],
+                        help="训练中 best checkpoint 的选择指标(open_set=伪未知综合分, "
+                             "pseudo_auroc=伪未知AUROC, pseudo_fpr95=1-伪未知FPR95)")
+    parser.add_argument("--model_select_pseudo_unknown_products", type=str, default=None,
+                        help="伪未知选模留出哪些已知类(逗号分隔, 默认按配置全部轮流留一)")
+    parser.add_argument("--model_select_pseudo_unknown_max_products", type=int, default=None,
+                        help="伪未知选模最多留出多少类")
+    parser.add_argument("--model_select_pseudo_unknown_min_samples", type=int, default=None,
+                        help="伪未知选模留出类在验证集的最少样本数")
+    parser.add_argument("--lambda_aux_unknown", type=float, default=None,
+                        help="训练期伪未知推离损失权重(默认0关闭; 开启时需 aux_unknown_train_idx)")
+    parser.add_argument("--aux_unknown_batch_size", type=int, default=None,
+                        help="训练期伪未知每次训练步抽取样本数(默认16)")
+    parser.add_argument("--aux_unknown_target_radius_norm", type=float, default=None,
+                        help="伪未知目标 d1/r 距离比(默认1.2, 已知95分位半径约为1.0)")
+    parser.add_argument("--aux_unknown_buffer_per_class", type=int, default=None,
+                        help="伪未知损失估计各类原型/半径的滑动窗口样本数(默认64)")
     parser.add_argument("--model_select_min_epoch", type=int, default=None,
                         help="选模最小 epoch (只在该 epoch 之后才允许更新 best checkpoint)")
     parser.add_argument("--model_select_save_checkpoints", action="store_true",
@@ -503,7 +520,8 @@ def main():
                         help="启用严格可复现训练：固定 worker/采样/CUDA 随机路径，关闭 AMP/TF32")
     parser.add_argument("--fast_train", action="store_true",
                         help="训练加速(仅 train)：关闭严格确定性，启用 AMP/TF32/cuDNN benchmark、"
-                             "共享内存张量缓存及快速增强随机数；batch_size 和选模规则不变")
+                             "共享内存张量缓存、快速增强随机数，并固定采样器与增强 worker 种子；"
+                             "batch_size 和选模规则不变")
     parser.add_argument("--main_backbone", type=str, default=None,
                         help="主干模型: gcms/transformer/resnet18/resnet50/wide_resnet50_2")
     parser.add_argument("--main_backbone_model", type=str, default=None,
@@ -691,6 +709,20 @@ def main():
         cfg.eval_interval = int(args.eval_interval)
         cfg.eval_interval_search = int(args.eval_interval)
         cfg.eval_interval_final = int(args.eval_interval)
+    for name in (
+        "lambda_aux_unknown", "aux_unknown_batch_size",
+        "aux_unknown_target_radius_norm", "aux_unknown_buffer_per_class",
+        "model_select_pseudo_unknown_products",
+        "model_select_pseudo_unknown_max_products",
+        "model_select_pseudo_unknown_min_samples",
+    ):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(cfg, name, value)
+    if not (0.0 <= float(cfg.lambda_aux_unknown) < float("inf")):
+        parser.error("--lambda_aux_unknown 必须为有限非负数")
+    if int(cfg.aux_unknown_batch_size) < 1:
+        parser.error("--aux_unknown_batch_size 必须 >= 1")
     if args.model_select_metric is not None:
         cfg.model_select_metric = args.model_select_metric
     if args.model_select_min_epoch is not None:
@@ -765,6 +797,7 @@ def main():
         if args.command != "train":
             parser.error("--fast_train 仅用于 train；evaluate 会自动恢复训练保存的 GPU 加速配置")
         cfg.deterministic = False
+        cfg.seed_dataloaders = True
         cfg.amp_enabled = True
         cfg.allow_tf32 = True
         cfg.cuda_benchmark = True
