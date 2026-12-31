@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from train import (
     _AuxPrototypeBuffer,
     _build_aux_unknown_loader,
+    _build_lr_scheduler,
     _checkpoint_improved,
     _frozen_batchnorm_for_aux,
     _loader_runtime_kwargs,
@@ -269,6 +270,27 @@ class AuxSafetyAndFastSeedTest(unittest.TestCase):
                              **kw2))
         for b1, b2 in zip(s1, s2):
             self.assertTrue(torch.equal(b1[0], b2[0]))
+
+    def test_lr_warmup_scheduler_and_legacy_equivalence(self):
+        p1 = torch.nn.Parameter(torch.zeros(1))
+        opt1 = torch.optim.AdamW([p1], lr=3e-4)
+        s_legacy = _build_lr_scheduler(opt1, total_epochs=100, warmup_epochs=0)
+        self.assertIsInstance(s_legacy, torch.optim.lr_scheduler.CosineAnnealingLR)
+
+        p2 = torch.nn.Parameter(torch.zeros(1))
+        opt2 = torch.optim.AdamW([p2], lr=3e-4)
+        s_warm = _build_lr_scheduler(opt2, total_epochs=100, warmup_epochs=5)
+        lrs = []
+        for _ in range(7):
+            lrs.append(opt2.param_groups[0]["lr"])
+            s_warm.step()
+        expected_first5 = [3e-4 * (i + 1) / 5.0 for i in range(5)]
+        for got, exp in zip(lrs[:5], expected_first5):
+            self.assertAlmostEqual(got, exp, places=10)
+        self.assertAlmostEqual(lrs[5], 3e-4, places=10)
+        self.assertLess(lrs[6], lrs[5])
+        with self.assertRaises(ValueError):
+            _build_lr_scheduler(opt2, total_epochs=5, warmup_epochs=5)
 
 
 class TrainEpochIntegrationTest(unittest.TestCase):

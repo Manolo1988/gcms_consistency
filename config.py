@@ -207,6 +207,8 @@ class Config:
 
     # ── 训练 (单阶段) ──────────────────────────────────────
     epochs: int = 100
+    lr_warmup_epochs: int = 0              # 线性学习率 warmup 轮数(0=关闭, 保持原 CosineAnnealingLR)
+    stop_after_epoch: int = 0              # 诊断探针: >0 时保留完整 T_max 调度并在该轮后停止(0=不提前停)
     batch_size: int = 32
     lr: float = 3e-4
     weight_decay: float = 1e-4
@@ -377,6 +379,7 @@ class Config:
     channels_last: bool = True                 # CUDA 卷积使用 NHWC memory format
     torch_compile: bool = False                # PyTorch 2 compile; 首轮较慢
     cuda_benchmark: bool = True                # 固定输入尺寸下启用 cuDNN benchmark
+    cudnn_deterministic: bool = False          # 仅开启 cuDNN 确定性卷积(可与 AMP 共存)
     deterministic: bool = False                # 正式复现/消融时启用严格确定性路径
     seed_dataloaders: bool = False             # 即使 deterministic=False 也固定采样器/worker 种子(--fast_train 会开启)
 

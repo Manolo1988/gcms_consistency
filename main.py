@@ -522,6 +522,16 @@ def main():
                         help="训练加速(仅 train)：关闭严格确定性，启用 AMP/TF32/cuDNN benchmark、"
                              "共享内存张量缓存、快速增强随机数，并固定采样器与增强 worker 种子；"
                              "batch_size 和选模规则不变")
+    parser.add_argument("--no_tf32", action="store_true",
+                        help="关闭 TF32(可在 --fast_train 后覆盖，仍保留 AMP FP16)")
+    parser.add_argument("--no_cuda_benchmark", action="store_true",
+                        help="关闭 cuDNN benchmark(可在 --fast_train 后覆盖)")
+    parser.add_argument("--cudnn_deterministic", action="store_true",
+                        help="启用 cuDNN 确定性卷积算法(可与 --fast_train 的 AMP 共存)")
+    parser.add_argument("--lr_warmup_epochs", type=int, default=None,
+                        help="线性 LR warmup 轮数(0=关闭；开启后前 N 轮从 lr/N 升到 lr 再余弦退火)")
+    parser.add_argument("--stop_after_epoch", type=int, default=None,
+                        help="诊断探针: 保持 --epochs 的完整 T_max 调度，但训练到第 N 轮后停止(0=关闭)")
     parser.add_argument("--main_backbone", type=str, default=None,
                         help="主干模型: gcms/transformer/resnet18/resnet50/wide_resnet50_2")
     parser.add_argument("--main_backbone_model", type=str, default=None,
@@ -804,6 +814,21 @@ def main():
         cfg.dataset_cache_in_memory = True
         cfg.aug_fast_noise = True
         cfg.aug_fast_mask = True
+    if args.no_tf32:
+        cfg.allow_tf32 = False
+    if args.no_cuda_benchmark:
+        cfg.cuda_benchmark = False
+    if args.cudnn_deterministic:
+        cfg.cudnn_deterministic = True
+        cfg.cuda_benchmark = False
+    if args.lr_warmup_epochs is not None:
+        cfg.lr_warmup_epochs = int(args.lr_warmup_epochs)
+    if args.stop_after_epoch is not None:
+        cfg.stop_after_epoch = int(args.stop_after_epoch)
+    if int(cfg.lr_warmup_epochs) < 0 or int(cfg.lr_warmup_epochs) >= int(cfg.epochs):
+        parser.error("--lr_warmup_epochs 必须满足 0 <= warmup < epochs")
+    if int(cfg.stop_after_epoch) < 0:
+        parser.error("--stop_after_epoch 必须为非负整数")
     if args.warmup_guard_enabled:
         cfg.warmup_guard_enabled = True
     if args.warmup_guard_compare_best:

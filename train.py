@@ -7,7 +7,7 @@
 """
 from contextlib import contextmanager
 import copy
-import json, time
+import json, math, time
 import os
 import random
 from pathlib import Path
@@ -379,14 +379,34 @@ def _move_batch_to_device(batch, device, channels_last=False):
     return batch_dev
 
 
+def _build_lr_scheduler(optimizer, total_epochs, warmup_epochs=0):
+    """Build cosine scheduler with optional linear warmup (warmup=0 keeps exact legacy behavior)."""
+    w = int(warmup_epochs or 0)
+    total = max(int(total_epochs), 1)
+    if w <= 0:
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total)
+    if w >= total:
+        raise ValueError(f"lr_warmup_epochs ({w}) must be < epochs ({total})")
+
+    def lr_lambda(epoch_idx):
+        if epoch_idx < w:
+            return float(epoch_idx + 1) / float(w)
+        progress = min(max(float(epoch_idx - w) / float(max(total - w, 1)), 0.0), 1.0)
+        return 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lr_lambda)
+
+
 def _enable_cuda_fast_paths(cfg, device):
     if getattr(device, "type", "cpu") != "cuda":
         return
     deterministic = bool(getattr(cfg, "deterministic", False))
-    torch.backends.cudnn.benchmark = bool(
-        not deterministic and getattr(cfg, "cuda_benchmark", True)
+    cudnn_det = bool(deterministic or getattr(cfg, "cudnn_deterministic", False))
+    use_benchmark = bool(
+        not cudnn_det and getattr(cfg, "cuda_benchmark", True)
     )
-    torch.backends.cudnn.deterministic = deterministic
+    torch.backends.cudnn.benchmark = use_benchmark
+    torch.backends.cudnn.deterministic = cudnn_det
     if deterministic:
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
@@ -395,8 +415,6 @@ def _enable_cuda_fast_paths(cfg, device):
         except Exception:
             pass
         return
-    if bool(getattr(cfg, "cuda_benchmark", True)):
-        torch.backends.cudnn.benchmark = True
     allow_tf32 = bool(getattr(cfg, "allow_tf32", True))
     torch.backends.cuda.matmul.allow_tf32 = allow_tf32
     torch.backends.cudnn.allow_tf32 = allow_tf32
@@ -1266,6 +1284,11 @@ def run_fold(fold_idx, train_idx, val_idx, batch_name, metadata_csv, cfg):
                     f"epoch_ready={epoch_ready}, lr_ready={lr_ready})"
                 )
 
+        if stop_after_epoch > 0 and epoch_num >= stop_after_epoch:
+            print(f"    -> [Probe] stop_after_epoch={stop_after_epoch} reached "
+                  f"(T_max={cfg.epochs} kept intact)")
+            break
+
     if best_state is not None:
         _load_model_state(model, best_state)
 
@@ -1338,6 +1361,9 @@ def train_single_model(cfg: Config):
               f"amp={bool(getattr(cfg, 'amp_enabled', True))}, "
               f"tf32={bool(getattr(cfg, 'allow_tf32', True))}, "
               f"benchmark={bool(getattr(cfg, 'cuda_benchmark', True))}, "
+              f"cudnn_det={bool(getattr(cfg, 'cudnn_deterministic', False))}, "
+              f"lr_warmup={int(getattr(cfg, 'lr_warmup_epochs', 0) or 0)}, "
+              f"stop_after={int(getattr(cfg, 'stop_after_epoch', 0) or 0)}, "
               f"tensor_cache={bool(getattr(cfg, 'dataset_cache_in_memory', False))}, "
               f"fast_noise={bool(getattr(cfg, 'aug_fast_noise', False))}, "
               f"fast_mask={bool(getattr(cfg, 'aug_fast_mask', False))}, "
@@ -1440,8 +1466,9 @@ def train_single_model(cfg: Config):
     # ── 训练 ──
     optimizer = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=cfg.lr,
                                   weight_decay=cfg.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=cfg.epochs)
+    warmup_epochs = int(getattr(cfg, "lr_warmup_epochs", 0) or 0)
+    stop_after_epoch = int(getattr(cfg, "stop_after_epoch", 0) or 0)
+    scheduler = _build_lr_scheduler(optimizer, cfg.epochs, warmup_epochs=warmup_epochs)
     scaler = torch.cuda.amp.GradScaler(enabled=_cuda_amp_enabled(cfg, device))
     early_stop_ctrl = _resolve_early_stop_controls(cfg, cfg.epochs, cfg.lr)
 
@@ -1461,19 +1488,25 @@ def train_single_model(cfg: Config):
     swa_count = 0
 
     for epoch in range(cfg.epochs):
+        epoch_lr = float(optimizer.param_groups[0].get("lr", cfg.lr))
         m_train = train_one_epoch(model, loader_train, criterion, optimizer,
                                   device, epoch, cfg.epochs, cfg=cfg, scaler=scaler,
                                   loader_aux=loader_aux, aux_buffer=aux_buffer)
         scheduler.step()
         if frozen_protocol:
             from light_cnn_protocol import write_json
-            training_history.append({"epoch": epoch + 1, **m_train})
+            hist_row = {"epoch": epoch + 1, **m_train}
+            if warmup_epochs > 0 or stop_after_epoch > 0:
+                hist_row["lr"] = epoch_lr
+            training_history.append(hist_row)
             write_json(training_history, Path(cfg.output_dir) / "training_history.json")
 
         # 关闭 tqdm 时仍保留每轮可观测日志，避免看起来像“卡住”
+        lr_log = f"lr={epoch_lr:.2e} " if warmup_epochs > 0 else ""
         aux_log = (f"aux_unk={m_train.get('aux_unknown',0):.4f} "
                    f"aux_nd1={m_train.get('aux_radius_norm_d1',0):.3f} ") if loader_aux is not None else ""
         print(f"  Epoch {epoch+1}/{cfg.epochs}  "
+              f"{lr_log}"
               f"supcon={m_train.get('supcon',0):.3f} "
               f"cls={m_train.get('cls',0):.3f} "
               f"adv={m_train.get('adv',0):.3f} "
@@ -1627,6 +1660,11 @@ def train_single_model(cfg: Config):
                     f"(no_improve={no_improve_checks}/{early_stop_ctrl['patience']}, "
                     f"epoch_ready={epoch_ready}, lr_ready={lr_ready})"
                 )
+
+        if stop_after_epoch > 0 and epoch_num >= stop_after_epoch:
+            print(f"    -> [Probe] stop_after_epoch={stop_after_epoch} reached "
+                  f"(T_max={cfg.epochs} kept intact)")
+            break
 
     if best_state is not None:
         _load_model_state(model, best_state)
