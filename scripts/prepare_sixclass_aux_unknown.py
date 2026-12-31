@@ -112,8 +112,42 @@ def main():
     new_grid["source_manifest_fingerprint"] = new_manifest
     new_grid["split_file"] = "split.json"
 
+    aux_id_set = set(new_split["aux_unknown_train_record_ids"])
+    reserved_summary = six_split.get("reserved_samples") or {}
+    reserved_csv_name = reserved_summary.get("csv")
+    filtered_reserved = None
+    if reserved_csv_name:
+        reserved_src = six_dir / reserved_csv_name
+        if not reserved_src.is_file():
+            raise FileNotFoundError(
+                f"sixclass split.json declares reserved_samples.csv but file is missing: {reserved_src}"
+            )
+        reserved_df = pd.read_csv(reserved_src, encoding="utf-8-sig")
+        filtered_reserved = reserved_df[
+            ~reserved_df["record_id"].astype(str).isin(aux_id_set)
+        ].reset_index(drop=True)
+        if filtered_reserved.empty:
+            new_split.pop("reserved_samples", None)
+        else:
+            role_col = ("original_split_role"
+                        if "original_split_role" in filtered_reserved.columns
+                        else "split_role")
+            by_role = {
+                str(k): int(v)
+                for k, v in filtered_reserved[role_col].value_counts().sort_index().items()
+            }
+            new_split["reserved_samples"] = {
+                **reserved_summary,
+                "csv": reserved_csv_name,
+                "total": int(len(filtered_reserved)),
+                "by_original_split_role": by_role,
+                "note": "仅保留未进入 aux_unknown_train_idx 的留出样本（如 val/test_batch 的 RJD）",
+            }
+
     output.mkdir(parents=True, exist_ok=True)
     new_metadata.to_csv(output / "metadata.csv", index=False, encoding="utf-8-sig")
+    if filtered_reserved is not None and not filtered_reserved.empty:
+        filtered_reserved.to_csv(output / reserved_csv_name, index=False, encoding="utf-8-sig")
     (output / "split.json").write_text(
         json.dumps(new_split, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (output / "grid_info.json").write_text(
