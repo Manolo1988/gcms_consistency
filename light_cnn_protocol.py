@@ -197,16 +197,37 @@ def validate_derived_inputs(prepared, inspect_headers=True):
         if not frame.iloc[indices]["split_role"].eq(role).all():
             raise ValueError(f"Metadata role mismatch: {key}")
         counts[key] = len(indices)
+    aux_idx = list(split.get("aux_unknown_train_idx") or [])
+    aux_products = sorted(str(p) for p in split.get("aux_unknown_products", []))
+    known_products = [str(p) for p in split.get("known_products", [])]
+    holdout_products = sorted(str(p) for p in split.get("holdout_products", []))
+    if aux_idx:
+        if any(type(i) is not int or not 0 <= i < len(frame) for i in aux_idx):
+            raise ValueError("Invalid indices in aux_unknown_train_idx")
+        if len(aux_idx) != len(set(aux_idx)):
+            raise ValueError("Duplicate indices in aux_unknown_train_idx")
+        aux_rows = frame.iloc[aux_idx]
+        aux_ids = aux_rows["record_id"].astype(str).tolist()
+        if aux_ids != split.get("aux_unknown_train_record_ids"):
+            raise ValueError("Record identity/order mismatch: aux_unknown_train_idx")
+        if not aux_rows["split_role"].eq("train").all():
+            raise ValueError("aux_unknown_train_idx rows must come from split_role=='train'")
+        if not aux_products or set(aux_products) & (set(known_products) | set(holdout_products)):
+            raise ValueError("aux_unknown_products must be disjoint from known/holdout products")
+        if not set(aux_rows["product_coarse"].astype(str)).issubset(set(aux_products)):
+            raise ValueError("aux_unknown_train_idx contains products outside aux_unknown_products")
+        seen.extend(aux_idx)
     if sorted(seen) != list(range(len(frame))):
         raise ValueError("Split overlap, duplicates, or missing samples")
 
-    split_hash = hash_json({"protocol": split["protocol"], "manifest_fingerprint": manifest_hash,
-                            "partitions": actual_partitions})
+    hash_payload = {"protocol": split["protocol"], "manifest_fingerprint": manifest_hash,
+                    "partitions": actual_partitions}
+    if aux_idx:
+        hash_payload["aux_unknown_train_record_ids"] = split["aux_unknown_train_record_ids"]
+    split_hash = hash_json(hash_payload)
     if split_hash != split.get("split_fingerprint"):
         raise ValueError("Derived split fingerprint mismatch")
 
-    known_products = [str(p) for p in split.get("known_products", [])]
-    holdout_products = sorted(str(p) for p in split.get("holdout_products", []))
     if len(known_products) < 2 or set(known_products) & set(holdout_products):
         raise ValueError("Invalid known/holdout product declaration")
     known_groups = []
@@ -267,7 +288,8 @@ def validate_derived_inputs(prepared, inspect_headers=True):
 
     audit = {"protocol": split["protocol"], "status": "pass", "prepared_dir": str(prepared),
              "manifest_fingerprint": manifest_hash, "split_fingerprint": split_hash,
-             "counts": counts, "known_products": known_products, "batches": batches,
+             "counts": counts, "aux_unknown_count": len(aux_idx),
+             "known_products": known_products, "batches": batches,
              "shape": expected_shape, "tensor_files_checked": len(paths),
              "reserved_tensors_checked": reserved_checked,
              "all_tensor_headers_checked": inspect_headers}
